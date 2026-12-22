@@ -12,6 +12,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 ROUTERAI_BASE_URL = os.getenv("ROUTERAI_BASE_URL", "https://routerai.ru/api/v1").rstrip("/")
 DEFAULT_MODEL_PREFIX = os.getenv("ROUTERAI_MODEL_PREFIX", "google/")
 REQUEST_TIMEOUT = float(os.getenv("ROUTERAI_TIMEOUT", "120"))
+# Генерация изображений (особенно layers/8K) может занимать минуты.
+IMAGE_TIMEOUT = float(os.getenv("ROUTERAI_IMAGE_TIMEOUT", "600"))
 ROUTERAI_API_KEY = (os.getenv("ROUTERAI_API_KEY") or "").strip() or None
 # Клиентский ключ (X-Goog-Api-Key / ?key= / Authorization) используется, только если
 # включён ALLOW_CLIENT_TOKEN или не задан серверный ROUTERAI_API_KEY.
@@ -29,6 +31,16 @@ DEFAULT_MODEL_MAP: dict[str, str] = {
     "gemini-3.5-flash": "google/gemini-3.5-flash",
     "gemini-3.8-flash": "google/gemini-3.8-flash",
     "gemini-3.1-pro-preview": "google/gemini-3.1-pro-preview",
+    # Модели генерации изображений (Nano Banana).
+    "gemini-nano-banana-3": "google/gemini-nano-banana-3",
+    "gemini-nano-banana-2.1": "google/gemini-nano-banana-2.1",
+    "nano-banana-pro-preview": "google/gemini-3-pro-image-preview",
+    "gemini-3-pro-image": "google/gemini-3-pro-image",
+    "gemini-3-pro-image-preview": "google/gemini-3-pro-image-preview",
+    "gemini-3.1-flash-image": "google/gemini-3.1-flash-image",
+    "gemini-3.1-flash-image-preview": "google/gemini-3.1-flash-image-preview",
+    "gemini-3.1-flash-lite-image": "google/gemini-3.1-flash-lite-image",
+    "gemini-2.5-flash-image": "google/gemini-2.5-flash-image",
 }
 
 
@@ -129,6 +141,162 @@ def gemini_tools_to_openai(tools_cfg: Any) -> list[dict[str, Any]]:
                 }
             )
     return openai_tools
+
+
+_DATA_URL_RE = re.compile(r"^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$", re.S)
+_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+}
+_IMAGE_SIZE_VALUES = {"512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"}
+# RouterAI /chat/completions image_config.task: layers, upscale, svg.
+# В Gemini Interactions API SVG-задача называется svg_layering (RouterAI: svg).
+_IMAGE_TASK_ALIASES = {
+    "layers": "layers",
+    "upscale": "upscale",
+    "svg": "svg",
+    "svg_layering": "svg",
+}
+
+
+def _split_data_url(url: str) -> tuple[str, str] | None:
+    match = _DATA_URL_RE.match(url.strip())
+    if not match:
+        return None
+    return match.group(1).strip().lower(), match.group(2).strip()
+
+
+def _mime_from_uri(uri: str) -> str:
+    path = uri.split("?", 1)[0].split("#", 1)[0]
+    for ext, mime in _MIME_BY_EXT.items():
+        if path.lower().endswith(ext):
+            return mime
+    return "image/png"
+
+
+def _openai_image_media(item: Any) -> tuple[str | None, str | None]:
+    """Элемент images[]/content[] от RouterAI -> (mime_type, base64) либо (None, uri)."""
+    if isinstance(item, str):
+        item = {"url": item}
+    if not isinstance(item, dict):
+        return None, None
+
+    b64 = item.get("b64_json") or item.get("data")
+    mime = item.get("mime_type") or item.get("mimeType") or item.get("media_type")
+    if isinstance(b64, str) and b64:
+        return (mime if isinstance(mime, str) and mime else "image/png"), b64
+
+    url = item.get("url")
+    if not isinstance(url, str):
+        image_url = item.get("image_url")
+        if isinstance(image_url, dict):
+            url = image_url.get("url")
+        elif isinstance(image_url, str):
+            url = image_url
+    if not isinstance(url, str) or not url:
+        return None, None
+
+    parts = _split_data_url(url)
+    if parts:
+        data_mime, data = parts
+        return (mime if isinstance(mime, str) and mime else data_mime), data
+    return None, url
+
+
+def openai_images_to_gemini_parts(images: Any) -> list[dict[str, Any]]:
+    """images[] RouterAI -> Gemini parts с inlineData/fileData."""
+    if isinstance(images, dict):
+        images = [images]
+    if not isinstance(images, list):
+        return []
+    parts: list[dict[str, Any]] = []
+    for item in images:
+        mime, payload = _openai_image_media(item)
+        if not payload:
+            continue
+        if mime:
+            parts.append({"inlineData": {"mimeType": mime, "data": payload}})
+        else:
+            parts.append({"fileData": {"mimeType": _mime_from_uri(payload), "fileUri": payload}})
+    return parts
+
+
+def openai_images_to_interaction_blocks(images: Any) -> list[dict[str, Any]]:
+    """images[] RouterAI -> контент-блоки Interactions API ({"type":"image",...})."""
+    if isinstance(images, dict):
+        images = [images]
+    if not isinstance(images, list):
+        return []
+    blocks: list[dict[str, Any]] = []
+    for item in images:
+        mime, payload = _openai_image_media(item)
+        if not payload:
+            continue
+        if mime:
+            blocks.append({"type": "image", "mime_type": mime, "data": payload})
+        else:
+            blocks.append({"type": "image", "mime_type": _mime_from_uri(payload), "uri": payload})
+    return blocks
+
+
+def _normalize_image_size(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    upper = text.upper()
+    if upper in _IMAGE_SIZE_VALUES:
+        return upper
+    if upper.endswith("K") and upper[:-1].replace(".", "", 1).isdigit():
+        return upper
+    return text
+
+
+def normalize_image_config(raw: Any) -> dict[str, Any]:
+    """Gemini imageConfig / Interactions response_format -> RouterAI image_config."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    aspect = raw.get("aspect_ratio", raw.get("aspectRatio"))
+    if isinstance(aspect, str) and aspect.strip():
+        out["aspect_ratio"] = aspect.strip()
+    size = raw.get("image_size", raw.get("imageSize"))
+    if size is None:
+        size = raw.get("resolution")
+    normalized_size = _normalize_image_size(size)
+    if normalized_size:
+        out["image_size"] = normalized_size
+    background = raw.get("background")
+    if isinstance(background, str) and background.strip():
+        out["background"] = background.strip().lower()
+    task = raw.get("task")
+    if isinstance(task, str):
+        mapped_task = _IMAGE_TASK_ALIASES.get(task.strip().lower())
+        if mapped_task:
+            out["task"] = mapped_task
+    return out
+
+
+def _wants_image_output(cfg: Any) -> bool:
+    """responseModalities/response_modalities содержат IMAGE."""
+    if not isinstance(cfg, dict):
+        return False
+    modalities = cfg.get("response_modalities", cfg.get("responseModalities"))
+    if isinstance(modalities, str):
+        modalities = [modalities]
+    if not isinstance(modalities, list):
+        return False
+    return any(str(m).strip().lower() == "image" for m in modalities)
 
 
 def gemini_tool_choice_to_openai(tool_config: Any) -> Any:
@@ -336,6 +504,16 @@ def gemini_to_openai_payload(body: dict[str, Any], model: str, stream: bool) -> 
         if effect:
             payload["reasoning_effort"] = effect
 
+    # Генерация изображений: responseModalities + imageConfig -> modalities/image_config.
+    image_cfg = normalize_image_config(gen_cfg.get("imageConfig") or gen_cfg.get("image_config"))
+    if _wants_image_output(gen_cfg) or image_cfg:
+        payload["modalities"] = ["image", "text"]
+        if image_cfg:
+            payload["image_config"] = image_cfg
+    mask = body.get("mask")
+    if isinstance(mask, dict) and mask:
+        payload["mask"] = mask
+
     return payload
 
 
@@ -423,8 +601,14 @@ def openai_to_gemini_response(
             parts.append({"text": content})
         elif isinstance(content, list):
             for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text":
                     parts.append({"text": block.get("text", "")})
+                elif block.get("type") in ("image_url", "image", "output_image"):
+                    parts.extend(openai_images_to_gemini_parts([block]))
+        for block in src.get("images") or []:
+            parts.extend(openai_images_to_gemini_parts([block]))
 
         for tc in src.get("tool_calls") or []:
             if not isinstance(tc, dict):
@@ -582,6 +766,50 @@ def interaction_user_content(content: Any) -> Any:
     return parts
 
 
+def _is_mask_block(block: dict[str, Any]) -> bool:
+    annotations = block.get("annotations")
+    if not isinstance(annotations, list):
+        return False
+    for ann in annotations:
+        if isinstance(ann, dict):
+            ref = ann.get("reference_type") or ann.get("referenceType")
+            if isinstance(ref, str) and ref.strip().lower() == "mask":
+                return True
+    return False
+
+
+def _strip_interaction_masks(steps: list[Any]) -> tuple[list[Any], list[str]]:
+    """Выделяет mask-изображения из input: RouterAI ждёт их в top-level `mask`, а не в messages."""
+    mask_urls: list[str] = []
+    cleaned: list[Any] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            cleaned.append(step)
+            continue
+        if step.get("type") == "image" and _is_mask_block(step):
+            url = _interaction_media_url(step)
+            if url:
+                mask_urls.append(url)
+            continue
+        content = step.get("content")
+        if isinstance(content, list):
+            kept: list[Any] = []
+            changed = False
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "image" and _is_mask_block(block):
+                    url = _interaction_media_url(block)
+                    if url:
+                        mask_urls.append(url)
+                    changed = True
+                    continue
+                kept.append(block)
+            if changed:
+                step = dict(step)
+                step["content"] = kept
+        cleaned.append(step)
+    return cleaned, mask_urls
+
+
 def interaction_tools_to_openai(tools_cfg: Any) -> list[dict[str, Any]]:
     if not isinstance(tools_cfg, list):
         return []
@@ -711,6 +939,7 @@ def interactions_to_openai_payload(body: dict[str, Any], model: str, stream: boo
     else:
         steps = []
 
+    steps, mask_urls = _strip_interaction_masks(steps)
     bare_content_blocks: list[Any] = []
 
     def flush_bare_content() -> None:
@@ -819,9 +1048,43 @@ def interactions_to_openai_payload(body: dict[str, Any], model: str, stream: boo
     if stop_sequences:
         payload["stop"] = stop_sequences
 
-    response_format = cfg("response_format", "responseFormat")
-    if isinstance(response_format, dict) and response_format.get("type") in ("json_schema", "json_object"):
-        payload["response_format"] = response_format
+    response_format = body.get("response_format")
+    if response_format is None:
+        response_format = body.get("responseFormat")
+    if response_format is None:
+        response_format = cfg("response_format", "responseFormat")
+
+    image_cfg: dict[str, Any] = {}
+
+    def handle_response_format(item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        rtype = str(item.get("type") or "").strip().lower()
+        if rtype == "image":
+            payload["modalities"] = ["image", "text"]
+            image_cfg.update(normalize_image_config(item))
+        elif rtype in ("json_schema", "json_object"):
+            payload["response_format"] = item
+
+    if isinstance(response_format, list):
+        for item in response_format:
+            handle_response_format(item)
+    else:
+        handle_response_format(response_format)
+
+    # Gemini-style response_modalities (top-level в Interactions) / image_config в generation_config.
+    if _wants_image_output(body) or _wants_image_output(gen_cfg):
+        payload["modalities"] = ["image", "text"]
+    image_cfg.update(normalize_image_config(gen_cfg.get("image_config") or gen_cfg.get("imageConfig")))
+    if image_cfg:
+        payload["image_config"] = image_cfg
+        payload.setdefault("modalities", ["image", "text"])
+
+    mask = body.get("mask")
+    if isinstance(mask, dict) and mask:
+        payload["mask"] = mask
+    elif mask_urls:
+        payload["mask"] = {"image_url": {"url": mask_urls[0]}}
 
     thinking_level = cfg("thinking_level", "thinkingLevel")
     if isinstance(thinking_level, str) and thinking_level.strip():
@@ -848,6 +1111,7 @@ def openai_to_interaction_response(data: dict[str, Any], model: str) -> dict[str
     steps: list[dict[str, Any]] = []
     finish_reason: str | None = None
     has_tool_calls = False
+    output_image: dict[str, Any] | None = None
     choices = data.get("choices") or []
     for ch in choices[:1]:
         if not isinstance(ch, dict):
@@ -858,16 +1122,28 @@ def openai_to_interaction_response(data: dict[str, Any], model: str) -> dict[str
         if isinstance(reasoning, str) and reasoning:
             steps.append({"type": "thought", "summary": [{"type": "text", "text": reasoning}]})
         content = msg.get("content")
+        content_blocks: list[dict[str, Any]] = []
         if isinstance(content, str):
             text = content
         elif isinstance(content, list):
             text = "".join(
                 block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"
             )
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("image_url", "image", "output_image"):
+                    content_blocks.extend(openai_images_to_interaction_blocks([block]))
         else:
             text = ""
         if text:
-            steps.append({"type": "model_output", "content": [{"type": "text", "text": text}]})
+            content_blocks.insert(0, {"type": "text", "text": text})
+        content_blocks.extend(openai_images_to_interaction_blocks(msg.get("images")))
+        if content_blocks:
+            steps.append({"type": "model_output", "content": content_blocks})
+            if output_image is None:
+                output_image = next(
+                    (b for b in content_blocks if b.get("type") == "image" and b.get("data")),
+                    None,
+                )
         for tc in msg.get("tool_calls") or []:
             if not isinstance(tc, dict):
                 continue
@@ -906,6 +1182,8 @@ def openai_to_interaction_response(data: dict[str, Any], model: str) -> dict[str
     usage = interaction_usage_from_openai(data.get("usage"))
     if usage:
         out["usage"] = usage
+    if output_image is not None:
+        out["output_image"] = output_image
     return out
 
 
@@ -1034,6 +1312,7 @@ async def generate_proxy(
 
     include_thoughts = should_include_thoughts(body)
     payload = gemini_to_openai_payload(body, target_model, stream=is_stream)
+    request_timeout = IMAGE_TIMEOUT if payload.get("modalities") else REQUEST_TIMEOUT
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -1042,7 +1321,7 @@ async def generate_proxy(
 
     if not is_stream:
         try:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=request_timeout) as client:
                 resp = await client.post(
                     f"{ROUTERAI_BASE_URL}/chat/completions",
                     headers=headers,
@@ -1152,6 +1431,12 @@ async def generate_proxy(
                     if isinstance(delta.get("content"), str) and delta["content"]:
                         parts.append({"text": delta["content"]})
                         has_non_tool_payload = True
+
+                    for block in delta.get("images") or []:
+                        image_parts = openai_images_to_gemini_parts([block])
+                        if image_parts:
+                            parts.extend(image_parts)
+                            has_non_tool_payload = True
 
                     for tc in delta.get("tool_calls") or []:
                         if not isinstance(tc, dict):
@@ -1283,6 +1568,7 @@ async def interactions_proxy(
     is_stream = bool(body.get("stream"))
     include_thoughts = interaction_includes_thoughts(body)
     payload = interactions_to_openai_payload(body, target_model, stream=is_stream)
+    request_timeout = IMAGE_TIMEOUT if payload.get("modalities") else REQUEST_TIMEOUT
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -1291,7 +1577,7 @@ async def interactions_proxy(
 
     if not is_stream:
         try:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=request_timeout) as client:
                 resp = await client.post(
                     f"{ROUTERAI_BASE_URL}/chat/completions",
                     headers=headers,
@@ -1494,6 +1780,24 @@ async def interactions_proxy(
                                 "event_type": "step.delta",
                                 "index": text_step,
                                 "delta": {"type": "text", "text": content_piece},
+                            }
+                        )
+                        yield out
+
+                    for image_block in openai_images_to_interaction_blocks(delta.get("images")):
+                        out = close_thought_step()
+                        if text_step is None:
+                            idx = next_index
+                            next_index += 1
+                            text_step = idx
+                            out += sse_event(
+                                {"event_type": "step.start", "index": idx, "step": {"type": "model_output"}}
+                            )
+                        out += sse_event(
+                            {
+                                "event_type": "step.delta",
+                                "index": text_step,
+                                "delta": image_block,
                             }
                         )
                         yield out
