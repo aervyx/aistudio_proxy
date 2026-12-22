@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Google (Gemini API key) -> локальный прокси, который пересылает запросы в RouterAI.
+  // Прокси должен быть запущен: py .\proxy.py (порт 8080, http).
+  "providers": {
+    "google": {
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1beta",
+      },
+    },
+  },
+}

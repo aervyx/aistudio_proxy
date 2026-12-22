@@ -1,0 +1,1597 @@
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator
+
+import httpx
+from fastapi import FastAPI, Header, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+
+ROUTERAI_BASE_URL = os.getenv("ROUTERAI_BASE_URL", "https://routerai.ru/api/v1").rstrip("/")
+DEFAULT_MODEL_PREFIX = os.getenv("ROUTERAI_MODEL_PREFIX", "google/")
+REQUEST_TIMEOUT = float(os.getenv("ROUTERAI_TIMEOUT", "120"))
+ROUTERAI_API_KEY = (os.getenv("ROUTERAI_API_KEY") or "").strip() or None
+# Клиентский ключ (X-Goog-Api-Key / ?key= / Authorization) используется, только если
+# включён ALLOW_CLIENT_TOKEN или не задан серверный ROUTERAI_API_KEY.
+ALLOW_CLIENT_TOKEN = os.getenv("ROUTERAI_ALLOW_CLIENT_TOKEN", "false").lower() in ("1", "true", "yes", "on")
+
+# Только реально существующие у RouterAI модели + алиасы для старых имён AI Studio.
+DEFAULT_MODEL_MAP: dict[str, str] = {
+    "gemini-2.5-flash": "~google/gemini-flash-latest",
+    "gemini-2.5-pro": "~google/gemini-pro-latest",
+    "gemini-flash-latest": "~google/gemini-flash-latest",
+    # Алиас ~google/gemini-flash-lite-latest есть в /models RouterAI, но в chat/completions не работает;
+    # 2.5-flash-lite отдаёт ошибку 503 в стриме, поэтому используем актуальную 3.5-flash-lite.
+    "gemini-flash-lite-latest": "google/gemini-3.5-flash-lite",
+    "gemini-pro-latest": "~google/gemini-pro-latest",
+    "gemini-3.5-flash": "google/gemini-3.5-flash",
+    "gemini-3.8-flash": "google/gemini-3.8-flash",
+    "gemini-3.1-pro-preview": "google/gemini-3.1-pro-preview",
+}
+
+
+def load_model_map() -> dict[str, str]:
+    raw = os.getenv("ROUTERAI_MODEL_MAP")
+    if not raw:
+        return dict(DEFAULT_MODEL_MAP)
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("ROUTERAI_MODEL_MAP must be a JSON object")
+    merged = dict(DEFAULT_MODEL_MAP)
+    for k, v in parsed.items():
+        if isinstance(k, str) and isinstance(v, str):
+            merged[k.removeprefix("models/").strip()] = v.strip()
+    return merged
+
+
+MODEL_MAP = load_model_map()
+
+app = FastAPI(title="Gemini-to-RouterAI Proxy")
+
+
+def extract_token(
+    x_goog_api_key: str | None,
+    authorization: str | None,
+    key_param: str | None,
+) -> str | None:
+    client_token: str | None = None
+    if x_goog_api_key and x_goog_api_key.strip():
+        client_token = x_goog_api_key.strip()
+    elif key_param and key_param.strip():
+        client_token = key_param.strip()
+    elif authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        if token:
+            client_token = token
+
+    if ALLOW_CLIENT_TOKEN and client_token:
+        return client_token
+    # Серверный ключ приоритетнее клиентского: клиент (например, AI Studio/Gemini SDK)
+    # может прислать свой Google-ключ AIza..., который RouterAI не примет.
+    return ROUTERAI_API_KEY or client_token
+
+
+def resolve_model_name(raw_model: str) -> str:
+    clean = raw_model.removeprefix("models/").strip()
+    if clean in MODEL_MAP:
+        return MODEL_MAP[clean]
+    if clean.startswith("~"):
+        # Алиасы RouterAI вида ~google/gemini-flash-latest не префиксуются
+        return clean
+    if "/" not in clean and DEFAULT_MODEL_PREFIX:
+        return f"{DEFAULT_MODEL_PREFIX}{clean}"
+    return clean
+
+
+def _sanitize_schema(schema: Any) -> Any:
+    if isinstance(schema, dict):
+        out: dict[str, Any] = {}
+        for k, v in schema.items():
+            if k == "propertyOrdering":
+                # Gemini-специфичный ключ, не входящий в JSON Schema
+                continue
+            if k == "nullable":
+                continue
+            if k == "type" and isinstance(v, str):
+                out[k] = v.lower()
+            else:
+                out[k] = _sanitize_schema(v)
+        if schema.get("nullable") is True and isinstance(out.get("type"), str):
+            out["type"] = [out["type"], "null"]
+        return out
+    if isinstance(schema, list):
+        return [_sanitize_schema(x) for x in schema]
+    return schema
+
+
+def gemini_tools_to_openai(tools_cfg: Any) -> list[dict[str, Any]]:
+    if not isinstance(tools_cfg, list):
+        return []
+    openai_tools: list[dict[str, Any]] = []
+    for entry in tools_cfg:
+        if not isinstance(entry, dict):
+            continue
+        decls = entry.get("functionDeclarations") or entry.get("function_declarations") or []
+        for decl in decls:
+            if not isinstance(decl, dict) or "name" not in decl:
+                continue
+            params = decl.get("parameters") or decl.get("parametersJsonSchema") or {"type": "object", "properties": {}}
+            openai_tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": decl["name"],
+                        "description": decl.get("description", ""),
+                        "parameters": _sanitize_schema(params),
+                    },
+                }
+            )
+    return openai_tools
+
+
+def gemini_tool_choice_to_openai(tool_config: Any) -> Any:
+    if not isinstance(tool_config, dict):
+        return None
+    fn_cfg = tool_config.get("functionCallingConfig") or tool_config.get("function_calling_config")
+    if not isinstance(fn_cfg, dict):
+        return None
+    mode = str(fn_cfg.get("mode", "")).upper()
+    if mode == "AUTO":
+        return "auto"
+    if mode == "NONE":
+        return "none"
+    if mode == "ANY":
+        allowed = fn_cfg.get("allowedFunctionNames") or fn_cfg.get("allowed_function_names") or []
+        if len(allowed) == 1:
+            return {"type": "function", "function": {"name": allowed[0]}}
+        return "required"
+    return None
+
+
+def gemini_to_openai_payload(body: dict[str, Any], model: str, stream: bool) -> dict[str, Any]:
+    messages: list[dict[str, Any]] = []
+    call_id_to_name: dict[str, str] = {}
+    # Очереди id вызовов по имени функции: нужны, чтобы связать functionResponse
+    # (в Gemini обычно без id) с соответствующим assistant.tool_calls[].id.
+    pending_call_ids: dict[str, list[str]] = {}
+    call_seq = 0
+
+    def next_call_id(name: str, prefix: str = "call") -> str:
+        nonlocal call_seq
+        call_seq += 1
+        return f"{prefix}_{name or 'fn'}_{call_seq}"
+
+    sys_instr = body.get("systemInstruction") or body.get("system_instruction")
+    if isinstance(sys_instr, dict):
+        sys_parts = [
+            p.get("text", "")
+            for p in sys_instr.get("parts", [])
+            if isinstance(p, dict) and "text" in p
+        ]
+        if sys_parts:
+            messages.append({"role": "system", "content": "\n".join(sys_parts)})
+
+    for item in body.get("contents", []):
+        if not isinstance(item, dict):
+            continue
+        raw_role = item.get("role", "user")
+        parts = item.get("parts", [])
+
+        # Function responses в Gemini приходят как role="user" с part.functionResponse
+        fn_responses = [
+            p.get("functionResponse") or p.get("function_response")
+            for p in parts
+            if isinstance(p, dict) and ("functionResponse" in p or "function_response" in p)
+        ]
+        if fn_responses and raw_role != "model":
+            for resp in fn_responses:
+                if not isinstance(resp, dict):
+                    continue
+                name = resp.get("name", "")
+                call_id = resp.get("id")
+                if not call_id:
+                    queue = pending_call_ids.get(name) or []
+                    call_id = queue.pop(0) if queue else next_call_id(name, "call_resp")
+                response_obj = resp.get("response", {})
+                content_str = (
+                    response_obj
+                    if isinstance(response_obj, str)
+                    else json.dumps(response_obj, ensure_ascii=False)
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": content_str,
+                    }
+                )
+            continue
+
+        role = "assistant" if raw_role == "model" else raw_role
+        text_chunks: list[str] = []
+        multimodal_parts: list[dict[str, Any]] = []
+        tool_calls: list[dict[str, Any]] = []
+        has_media = False
+
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            if "text" in part:
+                text_chunks.append(part["text"])
+                multimodal_parts.append({"type": "text", "text": part["text"]})
+            elif "inlineData" in part or "inline_data" in part:
+                has_media = True
+                blob = part.get("inlineData") or part.get("inline_data") or {}
+                mime = blob.get("mimeType") or blob.get("mime_type") or "image/png"
+                data = blob.get("data", "")
+                multimodal_parts.append(
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+                )
+            elif "functionCall" in part or "function_call" in part:
+                fc = part.get("functionCall") or part.get("function_call") or {}
+                name = fc.get("name", "")
+                call_id = fc.get("id") or next_call_id(name)
+                call_id_to_name[call_id] = name
+                pending_call_ids.setdefault(name, []).append(call_id)
+                args = fc.get("args", {})
+                args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+                tool_calls.append(
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args_str},
+                    }
+                )
+
+        msg: dict[str, Any] = {"role": role}
+        if has_media:
+            msg["content"] = multimodal_parts
+        else:
+            joined = "".join(text_chunks)
+            if joined or not tool_calls:
+                msg["content"] = joined
+            else:
+                msg["content"] = None
+
+        if tool_calls and role == "assistant":
+            msg["tool_calls"] = tool_calls
+
+        messages.append(msg)
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": stream,
+    }
+
+    openai_tools = gemini_tools_to_openai(body.get("tools"))
+    if openai_tools:
+        payload["tools"] = openai_tools
+        tool_choice = gemini_tool_choice_to_openai(body.get("toolConfig") or body.get("tool_config"))
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
+    gen_cfg = body.get("generationConfig") or body.get("generation_config") or {}
+    if not isinstance(gen_cfg, dict):
+        gen_cfg = {}
+
+    if "temperature" in gen_cfg:
+        payload["temperature"] = gen_cfg["temperature"]
+    if "topP" in gen_cfg or "top_p" in gen_cfg:
+        payload["top_p"] = gen_cfg.get("topP", gen_cfg.get("top_p"))
+    if "topK" in gen_cfg or "top_k" in gen_cfg:
+        payload["top_k"] = gen_cfg.get("topK", gen_cfg.get("top_k"))
+    if "maxOutputTokens" in gen_cfg or "max_output_tokens" in gen_cfg:
+        payload["max_tokens"] = gen_cfg.get("maxOutputTokens", gen_cfg.get("max_output_tokens"))
+    if "candidateCount" in gen_cfg or "candidate_count" in gen_cfg:
+        payload["n"] = gen_cfg.get("candidateCount", gen_cfg.get("candidate_count"))
+    if "seed" in gen_cfg:
+        payload["seed"] = gen_cfg["seed"]
+    for gem_key, oa_key in (
+        ("presencePenalty", "presence_penalty"),
+        ("frequencyPenalty", "frequency_penalty"),
+    ):
+        if gem_key in gen_cfg:
+            payload[oa_key] = gen_cfg[gem_key]
+
+    stop_sequences = gen_cfg.get("stopSequences") or gen_cfg.get("stop_sequences")
+    if stop_sequences:
+        payload["stop"] = stop_sequences
+
+    # Structured output: responseMimeType / responseSchema -> response_format
+    mime = gen_cfg.get("responseMimeType") or gen_cfg.get("response_mime_type")
+    schema = gen_cfg.get("responseSchema") or gen_cfg.get("response_schema")
+    if schema:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "response",
+                "strict": False,
+                "schema": _sanitize_schema(schema),
+            },
+        }
+    elif isinstance(mime, str) and mime.lower() == "application/json":
+        payload["response_format"] = {"type": "json_object"}
+
+    # thinkingConfig -> reasoning_effort (RouterAI/OpenRouter-совместимый параметр)
+    thinking_cfg = gen_cfg.get("thinkingConfig") or gen_cfg.get("thinking_config")
+    if isinstance(thinking_cfg, dict):
+        effect = None
+        level = thinking_cfg.get("thinkingLevel") or thinking_cfg.get("thinking_level")
+        budget = thinking_cfg.get("thinkingBudget", thinking_cfg.get("thinking_budget"))
+        if isinstance(level, str) and level.strip():
+            effect = level.strip().lower()
+        elif isinstance(budget, (int, float)) and not isinstance(budget, bool):
+            if budget == 0:
+                effect = "none"
+            elif budget > 0:
+                if budget <= 2048:
+                    effect = "low"
+                elif budget <= 8192:
+                    effect = "medium"
+                else:
+                    effect = "high"
+        if effect:
+            payload["reasoning_effort"] = effect
+
+    return payload
+
+
+def should_include_thoughts(body: dict[str, Any]) -> bool:
+    gen_cfg = body.get("generationConfig") or body.get("generation_config") or {}
+    if not isinstance(gen_cfg, dict):
+        return False
+    thinking_cfg = gen_cfg.get("thinkingConfig") or gen_cfg.get("thinking_config")
+    if not isinstance(thinking_cfg, dict):
+        return False
+    return bool(thinking_cfg.get("includeThoughts") or thinking_cfg.get("include_thoughts"))
+
+
+def estimate_token_count(body: dict[str, Any]) -> int:
+    """Грубая локальная оценка (RouterAI не предоставляет /countTokens)."""
+    chunks: list[str] = []
+    media_tokens = 0
+
+    def collect(value: Any, key: str = "") -> None:
+        nonlocal media_tokens
+        if isinstance(value, str):
+            chunks.append(value)
+        elif isinstance(value, dict):
+            if key in ("inlineData", "inline_data"):
+                media_tokens += 258
+                return
+            for k, v in value.items():
+                collect(v, k)
+        elif isinstance(value, list):
+            for entry in value:
+                collect(entry, key)
+
+    for field in (
+        "systemInstruction",
+        "system_instruction",
+        "contents",
+        "tools",
+        "toolConfig",
+        "tool_config",
+    ):
+        if field in body:
+            collect(body[field], field)
+
+    text_tokens = (len("\n".join(chunks)) + 3) // 4
+    return max(1, text_tokens + media_tokens)
+
+
+def _parse_args_json(raw_args: str) -> dict[str, Any]:
+    if not raw_args:
+        return {}
+    try:
+        parsed = json.loads(raw_args)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except json.JSONDecodeError:
+        return {"_raw_arguments": raw_args}
+
+
+def openai_to_gemini_response(
+    data: dict[str, Any],
+    model: str,
+    include_thoughts: bool = False,
+) -> dict[str, Any]:
+    choices = data.get("choices", [])
+    candidates: list[dict[str, Any]] = []
+
+    finish_map = {
+        "stop": "STOP",
+        "length": "MAX_TOKENS",
+        "content_filter": "SAFETY",
+        "tool_calls": "STOP",
+        "function_call": "STOP",
+    }
+
+    for idx, ch in enumerate(choices):
+        src = ch.get("message") or ch.get("delta") or {}
+        parts: list[dict[str, Any]] = []
+
+        if include_thoughts:
+            reasoning = src.get("reasoning") or src.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                parts.append({"text": reasoning, "thought": True})
+
+        content = src.get("content")
+        if isinstance(content, str) and content:
+            parts.append({"text": content})
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append({"text": block.get("text", "")})
+
+        for tc in src.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = fn.get("name")
+            if not name:
+                continue
+            part: dict[str, Any] = {
+                "functionCall": {
+                    "name": name,
+                    "args": _parse_args_json(fn.get("arguments", "")),
+                }
+            }
+            if tc.get("id"):
+                part["functionCall"]["id"] = tc["id"]
+            parts.append(part)
+
+        finish_reason = finish_map.get(ch.get("finish_reason") or "", None)
+        cand: dict[str, Any] = {"index": idx, "content": {"role": "model", "parts": parts}}
+        if finish_reason:
+            cand["finishReason"] = finish_reason
+        candidates.append(cand)
+
+    usage = data.get("usage") or {}
+    out: dict[str, Any] = {
+        "candidates": candidates,
+        "modelVersion": model,
+        "responseId": data.get("id", f"proxy-{uuid.uuid4().hex[:12]}"),
+    }
+    if usage:
+        out["usageMetadata"] = {
+            "promptTokenCount": usage.get("prompt_tokens", 0),
+            "candidatesTokenCount": usage.get("completion_tokens", 0),
+            "totalTokenCount": usage.get("total_tokens", 0),
+        }
+    return out
+
+
+def interaction_usage_from_openai(usage: Any) -> dict[str, Any] | None:
+    if not isinstance(usage, dict):
+        return None
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    completion_details = usage.get("completion_tokens_details") or {}
+    cached_tokens = prompt_details.get("cached_tokens", 0) if isinstance(prompt_details, dict) else 0
+    reasoning_tokens = completion_details.get("reasoning_tokens", 0) if isinstance(completion_details, dict) else 0
+    if not reasoning_tokens:
+        reasoning_tokens = usage.get("reasoning_tokens") or 0
+    reasoning_tokens = int(reasoning_tokens or 0)
+    total_tokens = usage.get("total_tokens")
+    if total_tokens is None:
+        total_tokens = prompt_tokens + completion_tokens
+    return {
+        "total_input_tokens": prompt_tokens,
+        "total_cached_tokens": int(cached_tokens or 0),
+        # Interactions API считает токены размышлений отдельно от output (OpenCode их складывает).
+        "total_output_tokens": max(completion_tokens - reasoning_tokens, 0),
+        "total_thought_tokens": reasoning_tokens,
+        "total_tokens": int(total_tokens or 0),
+    }
+
+
+def _interaction_media_url(block: dict[str, Any]) -> str | None:
+    mime = block.get("mime_type") or block.get("mimeType") or "image/png"
+    data = block.get("data")
+    if isinstance(data, str) and data:
+        return f"data:{mime};base64,{data}"
+    uri = block.get("uri") or block.get("file_uri") or block.get("fileUri")
+    if isinstance(uri, str) and uri:
+        return uri
+    return None
+
+
+def interaction_blocks_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        content = [content]
+    if not isinstance(content, list):
+        return ""
+    chunks: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            chunks.append(block)
+        elif isinstance(block, dict):
+            btype = block.get("type")
+            if btype == "text" or (btype is None and "text" in block):
+                text = block.get("text")
+                if isinstance(text, str):
+                    chunks.append(text)
+    return "\n".join(chunks)
+
+
+def interaction_function_result_text(result: Any) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    if isinstance(result, list):
+        parts: list[str] = []
+        for block in result:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                btype = block.get("type")
+                if btype == "text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+                elif btype in ("image", "audio", "document", "video"):
+                    mime = block.get("mime_type") or block.get("mimeType") or ""
+                    parts.append(f"[{btype} output{f' ({mime})' if mime else ''}]")
+                else:
+                    parts.append(json.dumps(block, ensure_ascii=False))
+            else:
+                parts.append(str(block))
+        return "\n".join(parts)
+    return json.dumps(result, ensure_ascii=False)
+
+
+def interaction_user_content(content: Any) -> Any:
+    """Content пользователя (user_input) -> строка или список частей OpenAI."""
+    if isinstance(content, str):
+        return content
+    blocks = content if isinstance(content, list) else ([content] if isinstance(content, dict) else [])
+    parts: list[dict[str, Any]] = []
+    has_media = False
+    for block in blocks:
+        if isinstance(block, str):
+            parts.append({"type": "text", "text": block})
+            continue
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text" or (btype is None and "text" in block):
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append({"type": "text", "text": text})
+        elif btype == "image":
+            url = _interaction_media_url(block)
+            if url:
+                has_media = True
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+            else:
+                parts.append({"type": "text", "text": "[image]"})
+        elif btype in ("audio", "document", "video"):
+            mime = block.get("mime_type") or block.get("mimeType") or ""
+            parts.append({"type": "text", "text": f"[{btype} input{f' ({mime})' if mime else ''}]"})
+        elif isinstance(block.get("text"), str):
+            parts.append({"type": "text", "text": block["text"]})
+    if not has_media:
+        return "\n".join(p["text"] for p in parts if p["type"] == "text")
+    return parts
+
+
+def interaction_tools_to_openai(tools_cfg: Any) -> list[dict[str, Any]]:
+    if not isinstance(tools_cfg, list):
+        return []
+    openai_tools: list[dict[str, Any]] = []
+    for entry in tools_cfg:
+        if not isinstance(entry, dict):
+            continue
+        # Нативный формат Interactions API: {"type":"function","name":...,"description":...,"parameters":...}
+        if entry.get("type") == "function" and "name" in entry:
+            params = (
+                entry.get("parameters")
+                or entry.get("parameters_json_schema")
+                or entry.get("parametersJsonSchema")
+                or {"type": "object", "properties": {}}
+            )
+            openai_tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": entry["name"],
+                        "description": entry.get("description", ""),
+                        "parameters": _sanitize_schema(params),
+                    },
+                }
+            )
+            continue
+        # На всякий случай: OpenAI-подобный {"type":"function","function":{...}}
+        fn = entry.get("function")
+        if entry.get("type") == "function" and isinstance(fn, dict) and "name" in fn:
+            params = fn.get("parameters") or {"type": "object", "properties": {}}
+            openai_tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": fn["name"],
+                        "description": fn.get("description", ""),
+                        "parameters": _sanitize_schema(params),
+                    },
+                }
+            )
+            continue
+        # Gemini-формат {"functionDeclarations":[...]}
+        decls = entry.get("functionDeclarations") or entry.get("function_declarations")
+        if decls:
+            openai_tools.extend(gemini_tools_to_openai([entry]))
+    return openai_tools
+
+
+def interaction_tool_choice_to_openai(choice: Any) -> Any:
+    if isinstance(choice, str):
+        return {
+            "auto": "auto",
+            "none": "none",
+            "any": "required",
+            "required": "required",
+            "validated": "required",
+        }.get(choice.strip().lower())
+    if not isinstance(choice, dict):
+        return None
+    cfg = choice.get("allowed_tools") or choice.get("allowedTools") or choice
+    if not isinstance(cfg, dict):
+        return None
+    mode = str(cfg.get("mode", "")).strip().lower()
+    names = cfg.get("tools") or []
+    if isinstance(names, list) and len(names) == 1:
+        single = names[0]
+        name = single.get("name") if isinstance(single, dict) else single
+        if isinstance(name, str) and name:
+            return {"type": "function", "function": {"name": name}}
+    if mode in ("any", "validated", "required") or (isinstance(names, list) and len(names) > 1):
+        return "required"
+    if mode == "none":
+        return "none"
+    if mode == "auto":
+        return "auto"
+    return None
+
+
+def interactions_to_openai_payload(body: dict[str, Any], model: str, stream: bool) -> dict[str, Any]:
+    messages: list[dict[str, Any]] = []
+    sys_text = interaction_blocks_text(body.get("system_instruction") or body.get("systemInstruction"))
+    if sys_text:
+        messages.append({"role": "system", "content": sys_text})
+
+    openai_tools = interaction_tools_to_openai(body.get("tools"))
+    pending_call_ids: dict[str, list[str]] = {}
+    call_seq = 0
+
+    def next_call_id(name: str, prefix: str = "call") -> str:
+        nonlocal call_seq
+        call_seq += 1
+        return f"{prefix}_{name or 'fn'}_{call_seq}"
+
+    def append_assistant_text(text: str) -> None:
+        if not text:
+            return
+        last = messages[-1] if messages else None
+        if last is not None and last.get("role") == "assistant":
+            if last.get("content") is None:
+                last["content"] = text
+            elif isinstance(last.get("content"), str):
+                last["content"] += text
+        else:
+            messages.append({"role": "assistant", "content": text})
+
+    def append_assistant_tool_call(call_id: str, name: str, args_str: str) -> None:
+        last = messages[-1] if messages else None
+        if last is None or last.get("role") != "assistant":
+            last = {"role": "assistant", "content": None}
+            messages.append(last)
+        last.setdefault("content", None)
+        last.setdefault("tool_calls", []).append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            }
+        )
+
+    raw_input = body.get("input")
+    if isinstance(raw_input, str):
+        steps: list[Any] = [{"type": "user_input", "content": [{"type": "text", "text": raw_input}]}]
+    elif isinstance(raw_input, dict):
+        steps = [raw_input]
+    elif isinstance(raw_input, list):
+        steps = raw_input
+    else:
+        steps = []
+
+    bare_content_blocks: list[Any] = []
+
+    def flush_bare_content() -> None:
+        if not bare_content_blocks:
+            return
+        content = interaction_user_content(list(bare_content_blocks))
+        bare_content_blocks.clear()
+        if content:
+            messages.append({"role": "user", "content": content})
+
+    for step in steps:
+        if isinstance(step, str):
+            step = {"type": "user_input", "content": [{"type": "text", "text": step}]}
+        if not isinstance(step, dict):
+            continue
+        stype = step.get("type")
+        if stype in (None, "text", "image", "audio", "document", "video"):
+            bare_content_blocks.append(step)
+            continue
+        flush_bare_content()
+
+        if stype in ("user_input", "userInput"):
+            content = interaction_user_content(step.get("content"))
+            if content:
+                messages.append({"role": "user", "content": content})
+        elif stype in ("model_output", "modelOutput"):
+            append_assistant_text(interaction_blocks_text(step.get("content")))
+        elif stype == "thought":
+            # Прошлые размышления модели в OpenAI-совместимый запрос не передаём.
+            continue
+        elif stype in ("function_call", "functionCall"):
+            name = step.get("name") or ""
+            if not name:
+                continue
+            call_id = step.get("id") or next_call_id(name)
+            pending_call_ids.setdefault(name, []).append(call_id)
+            raw_args = step.get("arguments", {})
+            args_str = (
+                raw_args
+                if isinstance(raw_args, str)
+                else json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
+            )
+            append_assistant_tool_call(call_id, name, args_str)
+        elif stype in ("function_result", "functionResult", "tool_result"):
+            name = step.get("name") or ""
+            call_id = step.get("call_id") or step.get("callId") or step.get("id")
+            if not call_id:
+                queue = pending_call_ids.get(name) or []
+                call_id = queue.pop(0) if queue else next_call_id(name, "call_resp")
+            text = interaction_function_result_text(step.get("result", step.get("output")))
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
+        elif stype == "system_input":
+            text = interaction_blocks_text(step.get("content"))
+            if text:
+                messages.append({"role": "system", "content": text})
+            added_tools = step.get("added_tools") or step.get("addedTools")
+            if added_tools:
+                openai_tools.extend(interaction_tools_to_openai(added_tools))
+        # Неизвестные/серверные шаги (code_execution_call и т.п.) пропускаем.
+
+    flush_bare_content()
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": stream,
+    }
+
+    if openai_tools:
+        payload["tools"] = openai_tools
+        tool_choice = interaction_tool_choice_to_openai(body.get("tool_choice"))
+        gen_cfg_for_choice = body.get("generation_config") or body.get("generationConfig") or {}
+        if tool_choice is None and isinstance(gen_cfg_for_choice, dict):
+            tool_choice = interaction_tool_choice_to_openai(
+                gen_cfg_for_choice.get("tool_choice", gen_cfg_for_choice.get("toolChoice"))
+            )
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
+    gen_cfg = body.get("generation_config") or body.get("generationConfig") or {}
+    if not isinstance(gen_cfg, dict):
+        gen_cfg = {}
+
+    def cfg(*names: str) -> Any:
+        for name in names:
+            if name in gen_cfg and gen_cfg[name] is not None:
+                return gen_cfg[name]
+        return None
+
+    max_tokens = cfg("max_output_tokens", "maxOutputTokens")
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    temperature = cfg("temperature")
+    if temperature is not None:
+        payload["temperature"] = temperature
+    top_p = cfg("top_p", "topP")
+    if top_p is not None:
+        payload["top_p"] = top_p
+    top_k = cfg("top_k", "topK")
+    if top_k is not None:
+        payload["top_k"] = top_k
+    seed = cfg("seed")
+    if seed is not None:
+        payload["seed"] = seed
+    stop_sequences = cfg("stop_sequences", "stopSequences")
+    if stop_sequences:
+        payload["stop"] = stop_sequences
+
+    response_format = cfg("response_format", "responseFormat")
+    if isinstance(response_format, dict) and response_format.get("type") in ("json_schema", "json_object"):
+        payload["response_format"] = response_format
+
+    thinking_level = cfg("thinking_level", "thinkingLevel")
+    if isinstance(thinking_level, str) and thinking_level.strip():
+        effect = thinking_level.strip().lower()
+        if effect in ("xhigh", "extra_high"):
+            effect = "high"
+        elif effect in ("off", "disabled"):
+            effect = "none"
+        if effect in ("none", "minimal", "low", "medium", "high"):
+            payload["reasoning_effort"] = effect
+
+    return payload
+
+
+def interaction_includes_thoughts(body: dict[str, Any]) -> bool:
+    gen_cfg = body.get("generation_config") or body.get("generationConfig") or {}
+    if not isinstance(gen_cfg, dict):
+        return True
+    summaries = gen_cfg.get("thinking_summaries", gen_cfg.get("thinkingSummaries"))
+    return not (isinstance(summaries, str) and summaries.strip().lower() == "none")
+
+
+def openai_to_interaction_response(data: dict[str, Any], model: str) -> dict[str, Any]:
+    steps: list[dict[str, Any]] = []
+    finish_reason: str | None = None
+    has_tool_calls = False
+    choices = data.get("choices") or []
+    for ch in choices[:1]:
+        if not isinstance(ch, dict):
+            continue
+        msg = ch.get("message") or {}
+        finish_reason = ch.get("finish_reason") or finish_reason
+        reasoning = msg.get("reasoning") or msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            steps.append({"type": "thought", "summary": [{"type": "text", "text": reasoning}]})
+        content = msg.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "".join(
+                block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"
+            )
+        else:
+            text = ""
+        if text:
+            steps.append({"type": "model_output", "content": [{"type": "text", "text": text}]})
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            name = fn.get("name")
+            if not name:
+                continue
+            has_tool_calls = True
+            call_id = tc.get("id") or f"call_{name}_{len(steps) + 1}"
+            steps.append(
+                {
+                    "type": "function_call",
+                    "id": call_id,
+                    "name": name,
+                    "arguments": _parse_args_json(fn.get("arguments") or ""),
+                }
+            )
+
+    if has_tool_calls:
+        status = "requires_action"
+    elif finish_reason in ("length", "content_filter"):
+        status = "incomplete"
+    else:
+        status = "completed"
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out: dict[str, Any] = {
+        "id": data.get("id") or f"proxy-{uuid.uuid4().hex[:12]}",
+        "object": "interaction",
+        "model": model,
+        "status": status,
+        "created": now,
+        "updated": now,
+        "steps": steps,
+    }
+    usage = interaction_usage_from_openai(data.get("usage"))
+    if usage:
+        out["usage"] = usage
+    return out
+
+
+def _gemini_model_entry(model_id: str, display_name: str | None = None) -> dict[str, Any]:
+    return {
+        "name": f"models/{model_id}",
+        "displayName": display_name or model_id,
+        "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+    }
+
+
+async def _fetch_upstream_models(token: str) -> tuple[list[dict[str, Any]] | None, JSONResponse | None]:
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            resp = await client.get(
+                f"{ROUTERAI_BASE_URL}/models",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+    except httpx.HTTPError as exc:
+        return None, JSONResponse(
+            {"error": {"code": 502, "message": f"RouterAI request failed: {exc}"}},
+            status_code=502,
+        )
+
+    if resp.status_code >= 400:
+        return None, JSONResponse(
+            {"error": {"code": resp.status_code, "message": resp.text}},
+            status_code=resp.status_code,
+        )
+
+    try:
+        raw_items = resp.json().get("data", [])
+    except ValueError:
+        return None, JSONResponse(
+            {"error": {"code": 502, "message": f"Invalid JSON from RouterAI: {resp.text[:500]}"}},
+            status_code=502,
+        )
+
+    if not isinstance(raw_items, list):
+        raw_items = []
+    return [item for item in raw_items if isinstance(item, dict) and "id" in item], None
+
+
+@app.get("/{version}/models")
+async def list_models(
+    version: str,
+    x_goog_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    key: str | None = Query(default=None),
+) -> JSONResponse:
+    token = extract_token(x_goog_api_key, authorization, key)
+    if not token:
+        return JSONResponse({"error": {"code": 401, "message": "Missing RouterAI token"}}, status_code=401)
+
+    raw_items, error_response = await _fetch_upstream_models(token)
+    if error_response is not None:
+        return error_response
+
+    models = [_gemini_model_entry(item["id"]) for item in raw_items or []]
+    return JSONResponse({"models": models})
+
+
+@app.get("/{version}/models/{model_name:path}")
+async def get_model(
+    version: str,
+    model_name: str,
+    x_goog_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    key: str | None = Query(default=None),
+) -> JSONResponse:
+    token = extract_token(x_goog_api_key, authorization, key)
+    if not token:
+        return JSONResponse({"error": {"code": 401, "message": "Missing RouterAI token"}}, status_code=401)
+
+    clean = model_name.removeprefix("models/").strip()
+    resolved = resolve_model_name(clean)
+
+    raw_items, error_response = await _fetch_upstream_models(token)
+    if error_response is not None:
+        return error_response
+
+    candidates = {clean, resolved, f"~{clean}"}
+    matched = next((item for item in raw_items or [] if item.get("id") in candidates), None)
+    if matched is None:
+        return JSONResponse(
+            {"error": {"code": 404, "message": f"Model '{clean}' not found in RouterAI"}},
+            status_code=404,
+        )
+    return JSONResponse(_gemini_model_entry(clean, matched.get("name") or matched.get("id")))
+
+
+@app.post("/{version}/models/{model_action:path}")
+async def generate_proxy(
+    version: str,
+    model_action: str,
+    request: Request,
+    x_goog_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    key: str | None = Query(default=None),
+) -> Any:
+    token = extract_token(x_goog_api_key, authorization, key)
+    if not token:
+        return JSONResponse({"error": {"code": 401, "message": "Missing RouterAI token"}}, status_code=401)
+
+    match = re.match(r"^(.+?):(generateContent|streamGenerateContent|countTokens)$", model_action)
+    if not match:
+        return JSONResponse(
+            {"error": {"code": 404, "message": f"Unsupported Gemini action path: /{version}/models/{model_action}"}},
+            status_code=404,
+        )
+
+    raw_model, action = match.group(1), match.group(2)
+    requested_model = raw_model.removeprefix("models/").strip()
+    is_stream = action == "streamGenerateContent"
+    target_model = resolve_model_name(raw_model)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": {"code": 400, "message": "Request body must be valid JSON"}}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": {"code": 400, "message": "Request body must be a JSON object"}}, status_code=400)
+
+    if action == "countTokens":
+        return JSONResponse({"totalTokens": estimate_token_count(body)})
+
+    include_thoughts = should_include_thoughts(body)
+    payload = gemini_to_openai_payload(body, target_model, stream=is_stream)
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+    if not is_stream:
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                resp = await client.post(
+                    f"{ROUTERAI_BASE_URL}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                {"error": {"code": 502, "message": f"RouterAI request failed: {exc}"}},
+                status_code=502,
+            )
+
+        if resp.status_code >= 400:
+            return JSONResponse({"error": {"code": resp.status_code, "message": resp.text}}, status_code=resp.status_code)
+
+        try:
+            data = resp.json()
+        except ValueError:
+            return JSONResponse(
+                {"error": {"code": 502, "message": f"Invalid JSON from RouterAI: {resp.text[:500]}"}},
+                status_code=502,
+            )
+        return JSONResponse(openai_to_gemini_response(data, requested_model, include_thoughts))
+
+    # Стриминг: сначала открываем upstream-запрос, чтобы при ошибке до начала SSE
+    # вернуть честный HTTP-статус, а не 200 с error внутри потока.
+    client = httpx.AsyncClient(timeout=None)
+    try:
+        upstream_request = client.build_request(
+            "POST",
+            f"{ROUTERAI_BASE_URL}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+        resp = await client.send(upstream_request, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        return JSONResponse(
+            {"error": {"code": 502, "message": f"RouterAI request failed: {exc}"}},
+            status_code=502,
+        )
+
+    if resp.status_code >= 400:
+        err_text = (await resp.aread()).decode("utf-8", errors="replace")
+        await resp.aclose()
+        await client.aclose()
+        return JSONResponse({"error": {"code": resp.status_code, "message": err_text}}, status_code=resp.status_code)
+
+    async def sse_stream() -> AsyncIterator[str]:
+        # Накапливаем tool_calls по (choice_index, tool_index), чтобы отдавать валидный JSON args
+        tool_buffers: dict[tuple[int, int], dict[str, str]] = {}
+        response_id = f"proxy-{uuid.uuid4().hex[:12]}"
+        last_usage: dict[str, Any] | None = None
+        usage_emitted = False
+        finish_map = {
+            "stop": "STOP",
+            "length": "MAX_TOKENS",
+            "content_filter": "SAFETY",
+            "tool_calls": "STOP",
+            "function_call": "STOP",
+        }
+
+        def usage_metadata(usage: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "promptTokenCount": usage.get("prompt_tokens", 0),
+                "candidatesTokenCount": usage.get("completion_tokens", 0),
+                "totalTokenCount": usage.get("total_tokens", 0),
+            }
+
+        try:
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                if raw == "[DONE]":
+                    break
+
+                try:
+                    chunk = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+
+                response_id = chunk.get("id", response_id)
+                if isinstance(chunk.get("usage"), dict):
+                    last_usage = chunk["usage"]
+
+                choices = chunk.get("choices") or []
+                gemini_choices: list[dict[str, Any]] = []
+                has_non_tool_payload = False
+
+                for ch in choices:
+                    if not isinstance(ch, dict):
+                        continue
+                    c_idx = ch.get("index", 0)
+                    delta = ch.get("delta") or {}
+                    parts: list[dict[str, Any]] = []
+
+                    if include_thoughts:
+                        reasoning_piece = delta.get("reasoning") or delta.get("reasoning_content")
+                        if isinstance(reasoning_piece, str) and reasoning_piece:
+                            parts.append({"text": reasoning_piece, "thought": True})
+                            has_non_tool_payload = True
+
+                    if isinstance(delta.get("content"), str) and delta["content"]:
+                        parts.append({"text": delta["content"]})
+                        has_non_tool_payload = True
+
+                    for tc in delta.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        t_idx = tc.get("index", 0)
+                        key_pair = (c_idx, t_idx)
+                        buf = tool_buffers.setdefault(key_pair, {"id": "", "name": "", "args": ""})
+                        if tc.get("id"):
+                            buf["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            buf["name"] = fn["name"]
+                        if isinstance(fn.get("arguments"), str):
+                            buf["args"] += fn["arguments"]
+
+                    finish_reason = ch.get("finish_reason")
+                    if finish_reason in ("tool_calls", "function_call"):
+                        for (bc_idx, _bt_idx), buf in list(tool_buffers.items()):
+                            if bc_idx != c_idx or not buf["name"]:
+                                continue
+                            fc_obj: dict[str, Any] = {
+                                "name": buf["name"],
+                                "args": _parse_args_json(buf["args"]),
+                            }
+                            if buf["id"]:
+                                fc_obj["id"] = buf["id"]
+                            parts.append({"functionCall": fc_obj})
+                        for k in [k for k in tool_buffers if k[0] == c_idx]:
+                            del tool_buffers[k]
+                        has_non_tool_payload = True
+
+                    if has_non_tool_payload or finish_reason:
+                        cand: dict[str, Any] = {"index": c_idx, "content": {"role": "model", "parts": parts}}
+                        mapped_finish = finish_map.get(finish_reason or "")
+                        if mapped_finish:
+                            cand["finishReason"] = mapped_finish
+                        gemini_choices.append(cand)
+
+                if gemini_choices:
+                    out: dict[str, Any] = {
+                        "candidates": gemini_choices,
+                        "modelVersion": requested_model,
+                        "responseId": response_id,
+                    }
+                    if last_usage:
+                        out["usageMetadata"] = usage_metadata(last_usage)
+                        usage_emitted = True
+                    yield f"data: {json.dumps(out, ensure_ascii=False)}\n\n"
+
+            # На случай, если провайдер закрыл стрим без finish_reason="tool_calls"
+            if tool_buffers:
+                grouped: dict[int, list[dict[str, Any]]] = {}
+                for (c_idx, _t_idx), buf in tool_buffers.items():
+                    if not buf["name"]:
+                        continue
+                    fc_obj = {
+                        "name": buf["name"],
+                        "args": _parse_args_json(buf["args"]),
+                    }
+                    if buf["id"]:
+                        fc_obj["id"] = buf["id"]
+                    grouped.setdefault(c_idx, []).append({"functionCall": fc_obj})
+                if grouped:
+                    out = {
+                        "candidates": [
+                            {
+                                "index": c_idx,
+                                "content": {"role": "model", "parts": group_parts},
+                                "finishReason": "STOP",
+                            }
+                            for c_idx, group_parts in grouped.items()
+                        ],
+                        "modelVersion": requested_model,
+                        "responseId": response_id,
+                    }
+                    if last_usage:
+                        out["usageMetadata"] = usage_metadata(last_usage)
+                        usage_emitted = True
+                    yield f"data: {json.dumps(out, ensure_ascii=False)}\n\n"
+
+            # usage может прийти отдельным чанком уже после finish_reason
+            if last_usage and not usage_emitted:
+                out = {
+                    "candidates": [],
+                    "modelVersion": requested_model,
+                    "responseId": response_id,
+                    "usageMetadata": usage_metadata(last_usage),
+                }
+                yield f"data: {json.dumps(out, ensure_ascii=False)}\n\n"
+        except httpx.HTTPError as exc:
+            err_obj = {"error": {"code": 502, "message": f"RouterAI stream failed: {exc}"}}
+            yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        sse_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/{version}/interactions")
+async def interactions_proxy(
+    version: str,
+    request: Request,
+    x_goog_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    key: str | None = Query(default=None),
+) -> Any:
+    """Gemini Interactions API (используется OpenCode Google provider) -> RouterAI."""
+    token = extract_token(x_goog_api_key, authorization, key)
+    if not token:
+        return JSONResponse({"error": {"code": 401, "message": "Missing RouterAI token"}}, status_code=401)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": {"code": 400, "message": "Request body must be valid JSON"}}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": {"code": 400, "message": "Request body must be a JSON object"}}, status_code=400)
+
+    raw_model = body.get("model")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        return JSONResponse({"error": {"code": 400, "message": "Field 'model' is required"}}, status_code=400)
+    requested_model = raw_model.removeprefix("models/").strip()
+    target_model = resolve_model_name(requested_model)
+    is_stream = bool(body.get("stream"))
+    include_thoughts = interaction_includes_thoughts(body)
+    payload = interactions_to_openai_payload(body, target_model, stream=is_stream)
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+    if not is_stream:
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                resp = await client.post(
+                    f"{ROUTERAI_BASE_URL}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                {"error": {"code": 502, "message": f"RouterAI request failed: {exc}"}},
+                status_code=502,
+            )
+        if resp.status_code >= 400:
+            return JSONResponse({"error": {"code": resp.status_code, "message": resp.text}}, status_code=resp.status_code)
+        try:
+            data = resp.json()
+        except ValueError:
+            return JSONResponse(
+                {"error": {"code": 502, "message": f"Invalid JSON from RouterAI: {resp.text[:500]}"}},
+                status_code=502,
+            )
+        return JSONResponse(openai_to_interaction_response(data, requested_model))
+
+    # Стриминг: открываем upstream-запрос до возврата StreamingResponse,
+    # чтобы ошибки RouterAI до начала SSE отдавались реальным HTTP-статусом.
+    client = httpx.AsyncClient(timeout=None)
+    try:
+        upstream_request = client.build_request(
+            "POST",
+            f"{ROUTERAI_BASE_URL}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+        resp = await client.send(upstream_request, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        return JSONResponse(
+            {"error": {"code": 502, "message": f"RouterAI request failed: {exc}"}},
+            status_code=502,
+        )
+
+    if resp.status_code >= 400:
+        err_text = (await resp.aread()).decode("utf-8", errors="replace")
+        await resp.aclose()
+        await client.aclose()
+        return JSONResponse({"error": {"code": resp.status_code, "message": err_text}}, status_code=resp.status_code)
+
+    async def interaction_sse() -> AsyncIterator[str]:
+        interaction_id = f"proxy-{uuid.uuid4().hex[:12]}"
+        next_index = 0
+        text_step: int | None = None
+        thought_step: int | None = None
+        # (choice_index, tool_index) -> состояние шага function_call
+        tool_state: dict[tuple[int, int], dict[str, Any]] = {}
+        tool_order: list[tuple[int, int]] = []
+        has_tool_calls = False
+        finish_reason: str | None = None
+        last_usage: dict[str, Any] | None = None
+
+        def sse_event(obj: dict[str, Any]) -> str:
+            return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+        def close_text_step() -> str:
+            nonlocal text_step
+            if text_step is None:
+                return ""
+            idx = text_step
+            text_step = None
+            return sse_event({"event_type": "step.stop", "index": idx})
+
+        def close_thought_step() -> str:
+            nonlocal thought_step
+            if thought_step is None:
+                return ""
+            idx = thought_step
+            thought_step = None
+            return sse_event({"event_type": "step.stop", "index": idx})
+
+        def ensure_tool_started(tool_key: tuple[int, int]) -> str:
+            nonlocal next_index, has_tool_calls
+            st = tool_state.get(tool_key)
+            if st is None or st["started"] or not st["name"]:
+                return ""
+            pieces: list[str] = [close_thought_step(), close_text_step()]
+            idx = next_index
+            next_index += 1
+            call_id = st["id"] or f"call_{st['name']}_{idx}"
+            st["started"] = True
+            st["index"] = idx
+            st["id"] = call_id
+            has_tool_calls = True
+            pieces.append(
+                sse_event(
+                    {
+                        "event_type": "step.start",
+                        "index": idx,
+                        "step": {"type": "function_call", "id": call_id, "name": st["name"], "arguments": {}},
+                    }
+                )
+            )
+            if st["pending_args"]:
+                fragment = "".join(st["pending_args"])
+                st["pending_args"].clear()
+                pieces.append(
+                    sse_event(
+                        {
+                            "event_type": "step.delta",
+                            "index": idx,
+                            "delta": {"type": "arguments_delta", "arguments": fragment},
+                        }
+                    )
+                )
+            return "".join(pieces)
+
+        try:
+            yield sse_event(
+                {
+                    "event_type": "interaction.created",
+                    "interaction": {
+                        "id": interaction_id,
+                        "object": "interaction",
+                        "status": "in_progress",
+                        "model": requested_model,
+                    },
+                }
+            )
+
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                if raw == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+
+                if isinstance(chunk.get("error"), dict):
+                    err = chunk["error"]
+                    yield sse_event(
+                        {
+                            "event_type": "error",
+                            "error": {
+                                "code": str(err.get("code") or err.get("type") or "upstream_error"),
+                                "message": str(err.get("message") or "RouterAI stream error"),
+                            },
+                        }
+                    )
+                    return
+
+                if isinstance(chunk.get("usage"), dict):
+                    last_usage = chunk["usage"]
+
+                for ch in chunk.get("choices") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    c_idx = ch.get("index", 0)
+                    delta = ch.get("delta") or {}
+                    fr = ch.get("finish_reason")
+                    if fr:
+                        finish_reason = fr
+
+                    if include_thoughts:
+                        reasoning_piece = delta.get("reasoning")
+                        if not isinstance(reasoning_piece, str) or not reasoning_piece:
+                            reasoning_piece = delta.get("reasoning_content")
+                        if isinstance(reasoning_piece, str) and reasoning_piece:
+                            out = close_text_step()
+                            if thought_step is None:
+                                idx = next_index
+                                next_index += 1
+                                thought_step = idx
+                                out += sse_event(
+                                    {"event_type": "step.start", "index": idx, "step": {"type": "thought"}}
+                                )
+                            out += sse_event(
+                                {
+                                    "event_type": "step.delta",
+                                    "index": thought_step,
+                                    "delta": {"type": "thought_summary", "content": {"type": "text", "text": reasoning_piece}},
+                                }
+                            )
+                            yield out
+
+                    content_piece = delta.get("content")
+                    if isinstance(content_piece, str) and content_piece:
+                        out = close_thought_step()
+                        if text_step is None:
+                            idx = next_index
+                            next_index += 1
+                            text_step = idx
+                            out += sse_event(
+                                {"event_type": "step.start", "index": idx, "step": {"type": "model_output"}}
+                            )
+                        out += sse_event(
+                            {
+                                "event_type": "step.delta",
+                                "index": text_step,
+                                "delta": {"type": "text", "text": content_piece},
+                            }
+                        )
+                        yield out
+
+                    for tc in delta.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        t_idx = tc.get("index", 0)
+                        tool_key = (c_idx, t_idx)
+                        st = tool_state.get(tool_key)
+                        if st is None:
+                            st = {"id": "", "name": "", "started": False, "index": None, "pending_args": []}
+                            tool_state[tool_key] = st
+                            tool_order.append(tool_key)
+                        if tc.get("id"):
+                            st["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            st["name"] = fn["name"]
+                        arg_fragment = fn.get("arguments")
+                        if isinstance(arg_fragment, str) and arg_fragment:
+                            if st["started"]:
+                                yield sse_event(
+                                    {
+                                        "event_type": "step.delta",
+                                        "index": st["index"],
+                                        "delta": {"type": "arguments_delta", "arguments": arg_fragment},
+                                    }
+                                )
+                            else:
+                                st["pending_args"].append(arg_fragment)
+                        out = ensure_tool_started(tool_key)
+                        if out:
+                            yield out
+
+                    if fr in ("tool_calls", "function_call"):
+                        for tool_key in tool_order:
+                            out = ensure_tool_started(tool_key)
+                            if out:
+                                yield out
+
+            for tool_key in tool_order:
+                out = ensure_tool_started(tool_key)
+                if out:
+                    yield out
+
+            closing = close_thought_step() + close_text_step()
+            for tool_key in tool_order:
+                st = tool_state[tool_key]
+                if st["started"]:
+                    closing += sse_event({"event_type": "step.stop", "index": st["index"]})
+            if closing:
+                yield closing
+
+            if has_tool_calls:
+                status = "requires_action"
+            elif finish_reason in ("length", "content_filter"):
+                status = "incomplete"
+            else:
+                status = "completed"
+
+            interaction_obj: dict[str, Any] = {
+                "id": interaction_id,
+                "object": "interaction",
+                "status": status,
+                "model": requested_model,
+            }
+            usage_obj = interaction_usage_from_openai(last_usage)
+            if usage_obj:
+                interaction_obj["usage"] = usage_obj
+            yield sse_event({"event_type": "interaction.completed", "interaction": interaction_obj})
+        except httpx.HTTPError as exc:
+            yield sse_event(
+                {
+                    "event_type": "error",
+                    "error": {"code": "upstream_error", "message": f"RouterAI stream failed: {exc}"},
+                }
+            )
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        interaction_sse(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def fallback(full_path: str) -> PlainTextResponse:
+    return PlainTextResponse(
+        f"Path /{full_path} is not mapped to RouterAI /api/v1 endpoints.",
+        status_code=501,
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("PORT", "8080")), log_level="info")
