@@ -48,7 +48,126 @@ $env:NODE_USE_ENV_PROXY = "1"   # или NODE_OPTIONS="--use-env-proxy"
 $env:NODE_EXTRA_CA_CERTS = "$HOME\.aistudio_proxy\ca.pem"
 ```
 
-После этого запросы клиента к `https://generativelanguage.googleapis.com/v1beta/...` попадут в прокси и будут переведены в RouterAI; ключ клиента может быть любым непустым. Для браузера, использующего прокси, нужно дополнительно доверить `ca.pem` (например, `certutil -user -addstore Root "$HOME\.aistudio_proxy\ca.pem"`).
+После этого запросы клиента к `https://generativelanguage.googleapis.com/v1beta/...` попадут в прокси и будут переведены в RouterAI; ключ клиента может быть любым непустым. Для браузера, использующего прокси, нужно дополнительно доверить `ca.pem` (см. раздел ниже).
+
+### Свой сертификат для HTTPS-перехвата
+
+По умолчанию прокси сам создаёт локальный CA и сертификат сервера в `PROXY_CA_DIR` (`~/.aistudio_proxy`) при первом запуске, если файлов ещё нет:
+
+- `ca.pem`, `ca.key` — корневой CA, который нужно добавить в доверенные;
+- `server.pem`, `server.key` — сертификат для `generativelanguage.googleapis.com`.
+
+Чтобы перевыпустить сертификаты, удалите каталог `PROXY_CA_DIR` (или файлы в нём) и перезапустите прокси. Для использования собственных сертификатов положите в `PROXY_CA_DIR` файлы с такими же именами: `ca.pem`, `ca.key`, `server.pem`, `server.key`. Приватные ключи должны быть в PEM без пароля, а `server.pem` — содержать SAN для всех хостов из `PROXY_INTERCEPT_HOSTS`.
+
+#### Выпуск через OpenSSL
+
+Команды ниже — для bash (Linux, macOS; на Windows — WSL или Git Bash). В Git Bash на Windows добавьте `export MSYS_NO_PATHCONV=1`, иначе аргументы вида `/CN=...` будут преобразованы в пути Windows. В PowerShell на Windows сначала создайте каталог:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.aistudio_proxy" | Out-Null
+```
+
+```bash
+CERT_DIR="$HOME/.aistudio_proxy"
+mkdir -p "$CERT_DIR"
+cd "$CERT_DIR"
+
+# 1. Корневой CA
+openssl genrsa -out ca.key 2048
+openssl req -x509 -new -key ca.key -sha256 -days 3650 \
+  -subj "/CN=aistudio_proxy Local CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -out ca.pem
+
+# 2. Сертификат сервера для перехватываемого хоста
+openssl genrsa -out server.key 2048
+openssl req -new -key server.key \
+  -subj "/CN=generativelanguage.googleapis.com" \
+  -out server.csr
+
+cat > server.ext <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:generativelanguage.googleapis.com
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
+EOF
+
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out server.pem -days 825 -sha256 -extfile server.ext
+```
+
+Для нескольких хостов перечислите их в `subjectAltName` через запятую (`DNS:host1,DNS:host2`) и задайте тот же список в `PROXY_INTERCEPT_HOSTS`. На macOS/Linux ограничьте доступ к ключам: `chmod 600 ca.key server.key`.
+
+В PowerShell файл `server.ext` можно создать так:
+
+```powershell
+@'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:generativelanguage.googleapis.com
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
+'@ | Set-Content -Encoding ascii "$HOME\.aistudio_proxy\server.ext"
+```
+
+#### Доверие CA в разных ОС
+
+**Windows** (текущий пользователь, без прав администратора; Chrome и Edge используют хранилище Windows):
+
+```powershell
+certutil -user -addstore Root "$HOME\.aistudio_proxy\ca.pem"
+```
+
+**macOS** (связка ключей пользователя):
+
+```bash
+security add-trusted-cert -d -r trustRoot \
+  -k ~/Library/Keychains/login.keychain-db ~/.aistudio_proxy/ca.pem
+```
+
+Для доверия для всех пользователей используйте системную связку `/Library/Keychains/System.keychain` с `sudo`.
+
+**Linux (Debian/Ubuntu)**:
+
+```bash
+sudo cp ~/.aistudio_proxy/ca.pem /usr/local/share/ca-certificates/aistudio_proxy.crt
+sudo update-ca-certificates
+```
+
+**Linux (Fedora/RHEL/CentOS)**:
+
+```bash
+sudo cp ~/.aistudio_proxy/ca.pem /etc/pki/ca-trust/source/anchors/aistudio_proxy.pem
+sudo update-ca-trust
+```
+
+**Linux (Arch)**:
+
+```bash
+sudo trust anchor --store ~/.aistudio_proxy/ca.pem
+```
+
+Для Chrome/Chromium в Linux может дополнительно понадобиться NSS-хранилище (`libnss3-tools`):
+
+```bash
+certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "aistudio_proxy" -i ~/.aistudio_proxy/ca.pem
+```
+
+**Node.js (все ОС)**: системное хранилище не используется, путь к CA задаётся отдельно:
+
+```powershell
+$env:NODE_EXTRA_CA_CERTS = "$HOME\.aistudio_proxy\ca.pem"
+```
+
+```bash
+export NODE_EXTRA_CA_CERTS="$HOME/.aistudio_proxy/ca.pem"
+```
+
+Не передавайте `ca.key` и `server.key` третьим лицам и не коммитьте их в репозиторий.
 
 ## Эндпоинты
 
