@@ -26,6 +26,12 @@ python tests\test_image_units.py
 python tests\test_image_mock_e2e.py
 ```
 
+Проброс сторонних сайтов (HTTP-прокси и CONNECT-туннель) и работа Gemini API через тот же порт:
+
+```powershell
+python tests\test_forward_proxy.py
+```
+
 `test_interactions_units.py` использует обезличенный фикстур `tests/fixtures/capture_requests.jsonl`
 (реальные запросы OpenCode 2.5.1 к `/v1beta/interactions`, без заголовков и ключей).
 

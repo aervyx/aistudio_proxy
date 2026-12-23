@@ -1,6 +1,9 @@
+import asyncio
+import contextlib
 import json
 import os
 import re
+import socket
 import uuid
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
@@ -63,6 +66,109 @@ def load_model_map() -> dict[str, str]:
 MODEL_MAP = load_model_map()
 
 app = FastAPI(title="Gemini-to-RouterAI Proxy")
+
+PUBLIC_PORT = int(os.getenv("PORT", "8080"))
+FORWARD_TIMEOUT = float(os.getenv("PROXY_FORWARD_TIMEOUT", "60"))
+_HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1", "testserver"}
+
+
+def _parse_host_port(host_header: str, default_port: int = 80) -> tuple[str, int]:
+    host = (host_header or "").strip()
+    if host.startswith("["):
+        end = host.find("]")
+        if end != -1:
+            hostname = host[1:end].lower()
+            rest = host[end + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return hostname, int(rest[1:])
+            return hostname, default_port
+    if host.count(":") == 1:
+        hostname, port_s = host.rsplit(":", 1)
+        if port_s.isdigit():
+            return hostname.strip().lower(), int(port_s)
+    return host.lower(), default_port
+
+
+def _is_self_host(host_header: str) -> bool:
+    hostname, port = _parse_host_port(host_header, PUBLIC_PORT)
+    return hostname in _LOCAL_HOSTNAMES and port == PUBLIC_PORT
+
+
+def _external_target_url(request: Request) -> str | None:
+    """URL стороннего сайта для запроса, пришедшего через HTTP-прокси."""
+    host = request.headers.get("host")
+    if not host or _is_self_host(host):
+        return None
+    raw_path = request.scope.get("raw_path")
+    if isinstance(raw_path, bytes) and raw_path:
+        path = raw_path.decode("latin-1")
+    else:
+        path = request.url.path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    query = request.scope.get("query_string") or b""
+    url = f"http://{host.strip()}{path}"
+    if query:
+        url += "?" + query.decode("latin-1")
+    return url
+
+
+async def _forward_http_request(request: Request, url: str) -> Any:
+    headers = [
+        (k, v)
+        for k, v in request.headers.items()
+        if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != "host"
+    ]
+    body = await request.body()
+    client = httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=False,
+        timeout=httpx.Timeout(FORWARD_TIMEOUT, connect=15.0),
+    )
+    try:
+        upstream_req = client.build_request(request.method, url, headers=headers, content=body)
+        upstream_resp = await client.send(upstream_req, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        return PlainTextResponse(f"Bad Gateway: {exc}", status_code=502)
+
+    raw_headers = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in upstream_resp.headers.multi_items()
+        if k.lower() not in _HOP_BY_HOP_HEADERS
+    ]
+
+    async def relay_body() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in upstream_resp.aiter_raw():
+                if chunk:
+                    yield chunk
+        finally:
+            await upstream_resp.aclose()
+            await client.aclose()
+
+    response = StreamingResponse(relay_body(), status_code=upstream_resp.status_code)
+    response.raw_headers = raw_headers
+    return response
+
+
+@app.middleware("http")
+async def forward_external_requests(request: Request, call_next: Any) -> Any:
+    target_url = _external_target_url(request)
+    if target_url is None:
+        return await call_next(request)
+    return await _forward_http_request(request, target_url)
 
 
 def extract_token(
@@ -2067,7 +2173,10 @@ async def interactions_proxy(
     )
 
 
-@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+@app.api_route(
+    "/{full_path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+)
 async def fallback(full_path: str) -> PlainTextResponse:
     return PlainTextResponse(
         f"Path /{full_path} is not mapped to RouterAI /api/v1 endpoints.",
@@ -2075,7 +2184,154 @@ async def fallback(full_path: str) -> PlainTextResponse:
     )
 
 
-if __name__ == "__main__":
+async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            data = await src.read(65536)
+            if not data:
+                break
+            dst.write(data)
+            await dst.drain()
+    except (ConnectionError, OSError, asyncio.CancelledError):
+        pass
+    finally:
+        try:
+            dst.close()
+        except Exception:
+            pass
+
+
+async def _relay(
+    client_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+    remote_reader: asyncio.StreamReader,
+    remote_writer: asyncio.StreamWriter,
+) -> None:
+    tasks = [
+        asyncio.create_task(_pipe(client_reader, remote_writer)),
+        asyncio.create_task(_pipe(remote_reader, client_writer)),
+    ]
+    try:
+        _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for writer in (client_writer, remote_writer):
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+async def _handle_front_connection(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    internal_port: int,
+) -> None:
+    """Принимает запросы браузера: CONNECT туннелирует, остальное отдаёт FastAPI."""
+    try:
+        first_line = await asyncio.wait_for(reader.readline(), timeout=30)
+    except Exception:
+        writer.close()
+        return
+    if not first_line:
+        writer.close()
+        return
+
+    if first_line.lstrip().upper().startswith(b"CONNECT "):
+        parts = first_line.split()
+        if len(parts) < 2:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        target = parts[1].decode("latin-1")
+        try:
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=15)
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+        except Exception:
+            pass
+        host, port = _parse_host_port(target, 443)
+        try:
+            remote_reader, remote_writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port), timeout=15
+            )
+        except Exception:
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        await writer.drain()
+        await _relay(reader, writer, remote_reader, remote_writer)
+        return
+
+    try:
+        remote_reader, remote_writer = await asyncio.open_connection("127.0.0.1", internal_port)
+    except Exception:
+        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        return
+    remote_writer.write(first_line)
+    await remote_writer.drain()
+    await _relay(reader, writer, remote_reader, remote_writer)
+
+
+async def _serve() -> None:
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("PORT", "8080")), log_level="info")
+    internal_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    internal_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    internal_sock.bind(("127.0.0.1", 0))
+    internal_sock.listen(128)
+    internal_port = internal_sock.getsockname()[1]
+
+    class _InternalServer(uvicorn.Server):
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=internal_port,
+        log_level="warning",
+        access_log=False,
+    )
+    server = _InternalServer(config)
+    uvicorn_task = asyncio.create_task(server.serve(sockets=[internal_sock]))
+    try:
+        while not server.started:
+            if uvicorn_task.done():
+                await uvicorn_task
+                raise RuntimeError("uvicorn failed to start")
+            await asyncio.sleep(0.01)
+        public_server = await asyncio.start_server(
+            lambda r, w: _handle_front_connection(r, w, internal_port),
+            host="127.0.0.1",
+            port=PUBLIC_PORT,
+            reuse_address=True,
+        )
+        print(
+            f"Прокси запущен: http://127.0.0.1:{PUBLIC_PORT} "
+            "(Gemini API + HTTP/CONNECT прокси для остальных сайтов)",
+            flush=True,
+        )
+        async with public_server:
+            await public_server.serve_forever()
+    finally:
+        server.should_exit = True
+        with contextlib.suppress(Exception):
+            await uvicorn_task
+
+
+if __name__ == "__main__":
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(_serve())
