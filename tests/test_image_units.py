@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from pathlib import Path
@@ -333,6 +334,39 @@ txt = proxy.openai_to_interaction_response(
 )
 check("inter text resp unchanged", txt["steps"] == [{"type": "model_output", "content": [{"type": "text", "text": "hello"}]}], txt["steps"])
 check("inter text resp no output_image", "output_image" not in txt, txt)
+
+# embedded upstream error handling (HTTP 200 with {"error": ...})
+check("embedded error no_image -> 502", proxy.embedded_upstream_error(
+    {"error": {"code": "no_image", "message": "No image"}}) == (502, {"code": 502, "message": "No image", "status": "no_image"}))
+check("embedded error content_filter -> 400", proxy.embedded_upstream_error(
+    {"error": {"code": "content_filter", "message": "Blocked"}}) == (400, {"code": 400, "message": "Blocked", "status": "content_filter"}))
+check("embedded error normal response -> None", proxy.embedded_upstream_error({"choices": []}) is None)
+up = proxy.upstream_http_error(400, json.dumps({"error": {"message": "Invalid aspect_ratio value", "type": "invalid_request_error"}}))
+check("upstream_http_error status/message", up.status_code == 400 and json.loads(up.body) == {
+    "error": {"code": 400, "message": "Invalid aspect_ratio value", "status": "invalid_request_error"}
+}, up.body)
+
+# decomposition prompt with input image infers task=layers; explicit task is preserved
+decompose = "Decompose this anime character illustration into 4 separate full-canvas registered RGBA layers."
+def _layer_body(task=None):
+    gen = {"thinking_level": "high"}
+    if task:
+        gen["image_config"] = {"task": task}
+    return {
+        "input": [
+            {"type": "image", "mime_type": "image/png", "data": PNG},
+            {"type": "text", "text": decompose},
+        ],
+        "response_format": {"type": "image", "image_size": "1K", "aspect_ratio": "3:4"},
+        "generation_config": gen,
+    }
+lp = proxy.interactions_to_openai_payload(_layer_body(), "google/gemini-nano-banana-3", False)
+check("decompose infers task layers", lp.get("image_config") == {"aspect_ratio": "3:4", "image_size": "1K", "task": "layers"}, lp)
+lp2 = proxy.interactions_to_openai_payload(_layer_body("upscale"), "google/gemini-nano-banana-3", False)
+check("decompose explicit task kept", lp2.get("image_config") == {"aspect_ratio": "3:4", "image_size": "1K", "task": "upscale"}, lp2)
+no_img = {"input": decompose, "response_format": {"type": "image", "image_size": "1K"}}
+lp3 = proxy.interactions_to_openai_payload(no_img, "google/gemini-nano-banana-3", False)
+check("decompose text-only no inference", lp3.get("image_config") == {"image_size": "1K"}, lp3)
 
 print()
 print("FAILED:", fails if fails else "none")

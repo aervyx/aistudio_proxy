@@ -31,6 +31,8 @@ DEFAULT_MODEL_MAP: dict[str, str] = {
     "gemini-3.5-flash": "google/gemini-3.5-flash",
     "gemini-3.8-flash": "google/gemini-3.8-flash",
     "gemini-3.1-pro-preview": "google/gemini-3.1-pro-preview",
+    # Vision-модель Gemini 4 Hydrogen.
+    "gemini-4-hydrogen": "google/gemini-4-hydrogen",
     # Модели генерации изображений (Nano Banana).
     "gemini-nano-banana-3": "google/gemini-nano-banana-3",
     "gemini-nano-banana-2.1": "google/gemini-nano-banana-2.1",
@@ -297,6 +299,119 @@ def _wants_image_output(cfg: Any) -> bool:
     if not isinstance(modalities, list):
         return False
     return any(str(m).strip().lower() == "image" for m in modalities)
+
+
+def _upstream_error_detail(body_text: str) -> tuple[str, str | None]:
+    text = (body_text or "").strip()
+    if not text:
+        return "", None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text, None
+    if not isinstance(parsed, dict):
+        return text, None
+    err = parsed.get("error")
+    tag: Any = None
+    message: Any = None
+    if isinstance(err, dict):
+        message = err.get("message") or err.get("detail") or err.get("status") or err.get("type")
+        tag = err.get("status") or err.get("type") or err.get("code")
+    elif isinstance(err, str) and err.strip():
+        message = err
+    else:
+        message = parsed.get("message") or parsed.get("detail")
+        tag = parsed.get("status") or parsed.get("code")
+    if isinstance(message, str) and message.strip():
+        return message.strip(), (str(tag) if tag is not None and str(tag).strip() else None)
+    if message is not None:
+        return json.dumps(message, ensure_ascii=False), (str(tag) if tag is not None and str(tag).strip() else None)
+    return text, None
+
+
+def upstream_http_error(status_code: int, body_text: str) -> JSONResponse:
+    message, tag = _upstream_error_detail(body_text)
+    if not message:
+        message = "RouterAI request failed"
+    error_obj: dict[str, Any] = {"code": status_code, "message": message}
+    if tag:
+        error_obj["status"] = tag
+    return JSONResponse({"error": error_obj}, status_code=status_code)
+
+
+def _error_status_from_upstream(code: Any, message: str) -> int:
+    if isinstance(code, int) and not isinstance(code, bool) and 400 <= code <= 599:
+        return code
+    if isinstance(code, str):
+        clean = code.strip().lower()
+        if clean.isdigit():
+            num = int(clean)
+            if 400 <= num <= 599:
+                return num
+        if clean in {
+            "invalid_request_error",
+            "bad_request",
+            "invalid_argument",
+            "content_filter",
+            "safety",
+            "prompt_blocked",
+        }:
+            return 400
+        if clean in {"authentication_error", "unauthorized", "api_key_invalid", "unauthenticated"}:
+            return 401
+        if clean in {"permission_error", "permission_denied", "forbidden"}:
+            return 403
+        if clean in {"not_found_error", "not_found"}:
+            return 404
+        if clean in {"rate_limit_error", "rate_limit_exceeded", "resource_exhausted", "too_many_requests"}:
+            return 429
+        if clean in {"timeout", "deadline_exceeded"}:
+            return 504
+    low = (message or "").lower()
+    if "api key not valid" in low or "invalid api key" in low or "unauthorized" in low:
+        return 401
+    if "rate limit" in low or "quota exceeded" in low or "too many requests" in low:
+        return 429
+    if "content filter" in low or "safety" in low:
+        return 400
+    return 502
+
+
+def embedded_upstream_error(data: Any) -> tuple[int, dict[str, Any]] | None:
+    """RouterAI иногда отдаёт ошибку с HTTP 200 в теле {"error": {...}}."""
+    if not isinstance(data, dict) or "error" not in data:
+        return None
+    raw_err = data.get("error")
+    if raw_err is None:
+        return None
+    tag: Any = None
+    if isinstance(raw_err, str):
+        message = raw_err.strip() or "RouterAI error"
+        raw_code: Any = None
+    elif isinstance(raw_err, dict):
+        message = (
+            raw_err.get("message")
+            or raw_err.get("detail")
+            or raw_err.get("status")
+            or raw_err.get("type")
+            or "RouterAI error"
+        )
+        if not isinstance(message, str):
+            message = json.dumps(message, ensure_ascii=False)
+        raw_code = raw_err.get("code")
+        if raw_code is None:
+            raw_code = raw_err.get("type")
+        tag = raw_err.get("status")
+    else:
+        message = str(raw_err)
+        raw_code = None
+    status = _error_status_from_upstream(raw_code, message)
+    error_obj: dict[str, Any] = {"code": status, "message": message}
+    if isinstance(tag, str) and tag.strip():
+        error_obj["status"] = tag.strip()
+    elif isinstance(raw_code, str) and raw_code.strip():
+        error_obj["status"] = raw_code.strip()
+    return status, error_obj
 
 
 def gemini_tool_choice_to_openai(tool_config: Any) -> Any:
@@ -810,6 +925,53 @@ def _strip_interaction_masks(steps: list[Any]) -> tuple[list[Any], list[str]]:
     return cleaned, mask_urls
 
 
+_LAYER_DECOMPOSE_RE = re.compile(
+    r"\bdecompose\b[^\n]{0,160}?\binto\s+\d+\s+(?:separate\s+)?[^\n]{0,100}?\blayers\b",
+    re.IGNORECASE,
+)
+
+
+def _interaction_input_info(raw_input: Any) -> tuple[bool, str]:
+    """Есть ли в input изображение и какой текст (для эвристики task=layers)."""
+    has_image = False
+    texts: list[str] = []
+
+    def walk(node: Any) -> None:
+        nonlocal has_image
+        if isinstance(node, str):
+            texts.append(node)
+            return
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        btype = node.get("type")
+        if btype in (
+            "model_output",
+            "modelOutput",
+            "thought",
+            "function_call",
+            "functionCall",
+            "function_result",
+            "functionResult",
+        ):
+            return
+        if btype in ("image", "image_url"):
+            has_image = True
+        if btype == "text" or (btype is None and "text" in node):
+            text = node.get("text")
+            if isinstance(text, str):
+                texts.append(text)
+        content = node.get("content")
+        if isinstance(content, (str, list, dict)):
+            walk(content)
+
+    walk(raw_input)
+    return has_image, "\n".join(texts)
+
+
 def interaction_tools_to_openai(tools_cfg: Any) -> list[dict[str, Any]]:
     if not isinstance(tools_cfg, list):
         return []
@@ -1076,6 +1238,12 @@ def interactions_to_openai_payload(body: dict[str, Any], model: str, stream: boo
     if _wants_image_output(body) or _wants_image_output(gen_cfg):
         payload["modalities"] = ["image", "text"]
     image_cfg.update(normalize_image_config(gen_cfg.get("image_config") or gen_cfg.get("imageConfig")))
+    # Некоторые клиенты просят декомпозицию изображения на слои только промптом (без task),
+    # а RouterAI отдаёт несколько слоёв лишь при image_config.task="layers".
+    if image_cfg.get("task") is None and payload.get("modalities"):
+        has_input_image, input_text = _interaction_input_info(raw_input)
+        if has_input_image and _LAYER_DECOMPOSE_RE.search(input_text):
+            image_cfg["task"] = "layers"
     if image_cfg:
         payload["image_config"] = image_cfg
         payload.setdefault("modalities", ["image", "text"])
@@ -1209,10 +1377,7 @@ async def _fetch_upstream_models(token: str) -> tuple[list[dict[str, Any]] | Non
         )
 
     if resp.status_code >= 400:
-        return None, JSONResponse(
-            {"error": {"code": resp.status_code, "message": resp.text}},
-            status_code=resp.status_code,
-        )
+        return None, upstream_http_error(resp.status_code, resp.text)
 
     try:
         raw_items = resp.json().get("data", [])
@@ -1334,7 +1499,7 @@ async def generate_proxy(
             )
 
         if resp.status_code >= 400:
-            return JSONResponse({"error": {"code": resp.status_code, "message": resp.text}}, status_code=resp.status_code)
+            return upstream_http_error(resp.status_code, resp.text)
 
         try:
             data = resp.json()
@@ -1343,6 +1508,10 @@ async def generate_proxy(
                 {"error": {"code": 502, "message": f"Invalid JSON from RouterAI: {resp.text[:500]}"}},
                 status_code=502,
             )
+        embedded = embedded_upstream_error(data)
+        if embedded is not None:
+            status, error_obj = embedded
+            return JSONResponse({"error": error_obj}, status_code=status)
         return JSONResponse(openai_to_gemini_response(data, requested_model, include_thoughts))
 
     # Стриминг: сначала открываем upstream-запрос, чтобы при ошибке до начала SSE
@@ -1367,7 +1536,7 @@ async def generate_proxy(
         err_text = (await resp.aread()).decode("utf-8", errors="replace")
         await resp.aclose()
         await client.aclose()
-        return JSONResponse({"error": {"code": resp.status_code, "message": err_text}}, status_code=resp.status_code)
+        return upstream_http_error(resp.status_code, err_text)
 
     async def sse_stream() -> AsyncIterator[str]:
         # Накапливаем tool_calls по (choice_index, tool_index), чтобы отдавать валидный JSON args
@@ -1406,6 +1575,12 @@ async def generate_proxy(
                     continue
                 if not isinstance(chunk, dict):
                     continue
+
+                embedded = embedded_upstream_error(chunk)
+                if embedded is not None:
+                    _status, error_obj = embedded
+                    yield f"data: {json.dumps({'error': error_obj}, ensure_ascii=False)}\n\n"
+                    return
 
                 response_id = chunk.get("id", response_id)
                 if isinstance(chunk.get("usage"), dict):
@@ -1589,7 +1764,7 @@ async def interactions_proxy(
                 status_code=502,
             )
         if resp.status_code >= 400:
-            return JSONResponse({"error": {"code": resp.status_code, "message": resp.text}}, status_code=resp.status_code)
+            return upstream_http_error(resp.status_code, resp.text)
         try:
             data = resp.json()
         except ValueError:
@@ -1597,6 +1772,10 @@ async def interactions_proxy(
                 {"error": {"code": 502, "message": f"Invalid JSON from RouterAI: {resp.text[:500]}"}},
                 status_code=502,
             )
+        embedded = embedded_upstream_error(data)
+        if embedded is not None:
+            status, error_obj = embedded
+            return JSONResponse({"error": error_obj}, status_code=status)
         return JSONResponse(openai_to_interaction_response(data, requested_model))
 
     # Стриминг: открываем upstream-запрос до возврата StreamingResponse,
@@ -1621,7 +1800,7 @@ async def interactions_proxy(
         err_text = (await resp.aread()).decode("utf-8", errors="replace")
         await resp.aclose()
         await client.aclose()
-        return JSONResponse({"error": {"code": resp.status_code, "message": err_text}}, status_code=resp.status_code)
+        return upstream_http_error(resp.status_code, err_text)
 
     async def interaction_sse() -> AsyncIterator[str]:
         interaction_id = f"proxy-{uuid.uuid4().hex[:12]}"
@@ -1718,14 +1897,15 @@ async def interactions_proxy(
                 if not isinstance(chunk, dict):
                     continue
 
-                if isinstance(chunk.get("error"), dict):
-                    err = chunk["error"]
+                embedded = embedded_upstream_error(chunk)
+                if embedded is not None:
+                    _status, error_obj = embedded
                     yield sse_event(
                         {
                             "event_type": "error",
                             "error": {
-                                "code": str(err.get("code") or err.get("type") or "upstream_error"),
-                                "message": str(err.get("message") or "RouterAI stream error"),
+                                "code": error_obj.get("code", _status),
+                                "message": error_obj.get("message", "RouterAI stream error"),
                             },
                         }
                     )

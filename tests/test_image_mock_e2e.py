@@ -39,6 +39,39 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         RECORDS.append({"path": self.path, "auth": self.headers.get("authorization"), "body": body})
         stream = bool(body.get("stream"))
+        raw_body = json.dumps(body, ensure_ascii=False)
+        marker_error = "TRIGGER_HTTP200_ERROR" in raw_body
+        marker_filter = "TRIGGER_CONTENT_FILTER" in raw_body
+        marker_400 = "TRIGGER_HTTP400" in raw_body
+
+        if marker_error or marker_filter or marker_400:
+            if marker_400:
+                status, err = 400, {
+                    "message": "Invalid aspect_ratio value",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_error",
+                }
+            elif marker_filter:
+                status, err = 200, {"code": "content_filter", "message": "Blocked by content filter"}
+            else:
+                status, err = 200, {"code": "no_image", "message": "No image generated"}
+            if stream:
+                chunk = "data: " + json.dumps({"error": err}) + "\n\n"
+                payload = chunk.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            payload = json.dumps({"error": err}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         images = data_urls(body)
         wants_image = "modalities" in body
         text = "Generated image" if wants_image else "pong"
@@ -271,6 +304,122 @@ r = client.post(
 check("plain inter stream 200", r.status_code == 200 and "step.delta" in r.text and "interaction.completed" in r.text, r.text[:300])
 rec = RECORDS[-1]
 check("plain inter no modalities", "modalities" not in rec["body"], rec["body"])
+
+# 8. встроенная ошибка RouterAI с HTTP 200 в теле {"error": ...}
+r = client.post(
+    "/v1beta/interactions",
+    headers=HEADERS,
+    json={
+        "model": "gemini-nano-banana-3",
+        "input": "TRIGGER_HTTP200_ERROR",
+        "response_format": {"type": "image", "mime_type": "image/png"},
+    },
+)
+check("inter embedded no_image -> 502", r.status_code == 502, (r.status_code, r.text[:300]))
+j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+check("inter embedded error message", j.get("error", {}).get("message") == "No image generated", j)
+check("inter embedded error code/status", j.get("error", {}).get("code") == 502 and j.get("error", {}).get("status") == "no_image", j)
+
+r = client.post(
+    "/v1beta/interactions",
+    headers=HEADERS,
+    json={"model": "gemini-nano-banana-3", "input": "TRIGGER_CONTENT_FILTER", "response_format": {"type": "image"}},
+)
+check("inter embedded content_filter -> 400", r.status_code == 400, (r.status_code, r.text[:300]))
+j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+check("inter embedded content_filter message", j.get("error", {}).get("message") == "Blocked by content filter", j)
+
+r = client.post(
+    "/v1beta/models/gemini-nano-banana-3:generateContent",
+    headers=HEADERS,
+    json={
+        "contents": [{"role": "user", "parts": [{"text": "TRIGGER_HTTP200_ERROR"}]}],
+        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+    },
+)
+check("gen embedded no_image -> 502", r.status_code == 502, (r.status_code, r.text[:300]))
+j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+check("gen embedded error message", j.get("error", {}).get("message") == "No image generated", j)
+
+# 9. HTTP 4xx RouterAI: чистое сообщение и статус из JSON-тела
+r = client.post(
+    "/v1beta/interactions",
+    headers=HEADERS,
+    json={"model": "gemini-nano-banana-3", "input": "TRIGGER_HTTP400", "response_format": {"type": "image"}},
+)
+check("inter upstream 400 preserved", r.status_code == 400, (r.status_code, r.text[:300]))
+j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+check("inter upstream 400 message", j.get("error", {}).get("message") == "Invalid aspect_ratio value", j)
+check("inter upstream 400 status tag", j.get("error", {}).get("status") == "invalid_request_error", j)
+
+# 10. ошибка внутри SSE-потока
+r = client.post(
+    "/v1beta/interactions",
+    headers=HEADERS,
+    json={"model": "gemini-nano-banana-3", "input": "TRIGGER_HTTP200_ERROR", "stream": True},
+)
+events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+check(
+    "inter stream error event",
+    any(e.get("event_type") == "error" and e.get("error", {}).get("message") == "No image generated"
+        and e.get("error", {}).get("code") == 502 for e in events),
+    events,
+)
+
+r = client.post(
+    "/v1beta/models/gemini-nano-banana-3:streamGenerateContent?alt=sse",
+    headers=HEADERS,
+    json={"contents": [{"role": "user", "parts": [{"text": "TRIGGER_CONTENT_FILTER"}]}]},
+)
+stream_events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+check(
+    "gen stream error data",
+    any(e.get("error", {}).get("message") == "Blocked by content filter"
+        and e.get("error", {}).get("code") == 400 for e in stream_events),
+    stream_events,
+)
+
+# 11. декомпозиция на слои только промптом: авто task=layers
+layer_prompt = (
+    "Decompose this anime character illustration into 4 separate full-canvas registered "
+    "transparent RGBA PNG layers, preserving the EXACT painterly art style and pixel coordinates."
+)
+def layer_req(extra_gen_cfg=None, with_image=True):
+    inp = [{"type": "text", "text": layer_prompt}]
+    if with_image:
+        inp.insert(0, {"type": "image", "mime_type": "image/png", "data": PNG})
+    gen_cfg = {"thinking_level": "high"}
+    if extra_gen_cfg:
+        gen_cfg.update(extra_gen_cfg)
+    return {
+        "model": "gemini-nano-banana-3",
+        "input": inp,
+        "response_format": {"type": "image", "mime_type": "image/png", "image_size": "1K", "aspect_ratio": "3:4"},
+        "generation_config": gen_cfg,
+    }
+
+r = client.post("/v1beta/interactions", headers=HEADERS, json=layer_req())
+check("layer prompt 200", r.status_code == 200, r.text[:300])
+j = r.json() if r.status_code == 200 else {}
+blocks = [b for s in j.get("steps", []) if s.get("type") == "model_output" for b in s.get("content", [])]
+check("layer prompt gets 2 image blocks", [b.get("mime_type") for b in blocks if b.get("type") == "image"] == ["image/png", "image/jpeg"], blocks)
+rec = RECORDS[-1]
+check(
+    "layer prompt upstream task layers",
+    rec["body"].get("image_config") == {"aspect_ratio": "3:4", "image_size": "1K", "task": "layers"},
+    rec["body"].get("image_config"),
+)
+check("layer prompt modalities", rec["body"].get("modalities") == ["image", "text"], rec["body"].get("modalities"))
+
+r = client.post("/v1beta/interactions", headers=HEADERS, json=layer_req({"image_config": {"task": "svg_layering"}}))
+check("explicit task 200", r.status_code == 200, r.text[:300])
+rec = RECORDS[-1]
+check("explicit task preserved", rec["body"].get("image_config", {}).get("task") == "svg", rec["body"].get("image_config"))
+
+r = client.post("/v1beta/interactions", headers=HEADERS, json=layer_req(with_image=False))
+check("text-only layer prompt 200", r.status_code == 200, r.text[:300])
+rec = RECORDS[-1]
+check("text-only no task inference", rec["body"].get("image_config") == {"aspect_ratio": "3:4", "image_size": "1K"}, rec["body"].get("image_config"))
 
 server.shutdown()
 print()
