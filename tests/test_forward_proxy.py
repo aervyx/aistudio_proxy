@@ -5,15 +5,20 @@
   - POST-тело и заголовки пробрасываются;
   - gzip-ответ не декодируется повторно;
   - HTTPS-туннель через CONNECT работает;
+  - HTTPS-запрос к generativelanguage.googleapis.com перехватывается и
+    переводится в Gemini-роуты прокси (с подменой ключа на серверный);
   - Gemini API на локальном Host продолжает обрабатываться прокси;
   - пути Gemini на сторонём Host уходят на сторонний сайт, а не в Gemini-роуты.
 """
 import gzip
 import json
 import os
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +38,8 @@ def free_port() -> int:
 UP_PORT = free_port()
 PUB_PORT = free_port()
 ECHO_PORT = free_port()
+CERT_DIR = tempfile.mkdtemp(prefix="aistudio_proxy_certs_")
+UPSTREAM_REQUESTS = []
 
 GZIP_BODY = b"compressed-forward-body"
 
@@ -56,6 +63,9 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(length) if length else b""
         path = self.path
+        UPSTREAM_REQUESTS.append(
+            {"path": path, "auth": self.headers.get("authorization"), "body": body}
+        )
         if path.startswith("/api/v1/chat/completions"):
             resp = {
                 "id": "mock-gemini",
@@ -136,6 +146,7 @@ env = os.environ.copy()
 env["PORT"] = str(PUB_PORT)
 env["ROUTERAI_API_KEY"] = "test-forward-key"
 env["ROUTERAI_BASE_URL"] = f"http://127.0.0.1:{UP_PORT}/api/v1"
+env["PROXY_CA_DIR"] = CERT_DIR
 env["PYTHONIOENCODING"] = "utf-8"
 proc = subprocess.Popen(
     [sys.executable, str(ROOT / "proxy.py")],
@@ -313,6 +324,77 @@ try:
         status == 200 and data.get("method") == "POST" and data.get("path") == "/v1beta/interactions" and data.get("body") == "{}",
         (status, data),
     )
+
+    # 8. HTTPS-перехват generativelanguage.googleapis.com через CONNECT
+    ca_file = Path(CERT_DIR) / "ca.pem"
+    check("intercept CA generated", ca_file.exists(), CERT_DIR)
+    mitm_body = json.dumps(
+        {"model": "gemini-4-hydrogen", "input": "ping through mitm", "store": False}
+    ).encode()
+    tls_ctx = ssl.create_default_context(cafile=str(ca_file))
+    with socket.create_connection(("127.0.0.1", PUB_PORT), timeout=5) as sock:
+        sock.settimeout(10)
+        sock.sendall(
+            b"CONNECT generativelanguage.googleapis.com:443 HTTP/1.1\r\n"
+            b"Host: generativelanguage.googleapis.com:443\r\n\r\n"
+        )
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            part = sock.recv(4096)
+            if not part:
+                break
+            resp += part
+        check("MITM CONNECT 200", resp.startswith(b"HTTP/1.1 200"), resp[:200])
+        tls = tls_ctx.wrap_socket(sock, server_hostname="generativelanguage.googleapis.com")
+        try:
+            tls.sendall(
+                b"POST /v1beta/interactions HTTP/1.1\r\n"
+                b"Host: generativelanguage.googleapis.com\r\n"
+                b"x-goog-api-key: AIzaMUST_NOT_LEAK\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: " + str(len(mitm_body)).encode() + b"\r\n"
+                b"Connection: close\r\n\r\n" + mitm_body
+            )
+            chunks = []
+            while True:
+                part = tls.recv(65536)
+                if not part:
+                    break
+                chunks.append(part)
+            raw_https = b"".join(chunks)
+        finally:
+            tls.close()
+    status, _headers, body = split_response(raw_https)
+    try:
+        j = json.loads(body)
+    except ValueError:
+        j = {}
+    blocks = [
+        b
+        for s in j.get("steps", [])
+        if s.get("type") == "model_output"
+        for b in s.get("content", [])
+    ] if status == 200 else []
+    check(
+        "MITM interactions translated to text",
+        status == 200 and {"type": "text", "text": "pong"} in blocks,
+        (status, raw_https[:400]),
+    )
+    rec = UPSTREAM_REQUESTS[-1] if UPSTREAM_REQUESTS else {}
+    try:
+        up_body = json.loads(rec.get("body") or b"{}")
+    except ValueError:
+        up_body = {}
+    check("MITM upstream chat/completions", str(rec.get("path", "")).startswith("/api/v1/chat/completions"), rec)
+    check("MITM upstream server key", rec.get("auth") == "Bearer test-forward-key", rec)
+    check("MITM upstream client key not leaked", "AIzaMUST_NOT_LEAK" not in str(rec), rec)
+    check("MITM upstream model mapped", up_body.get("model") == "google/gemini-4-hydrogen", up_body)
+    user_msgs = [m for m in up_body.get("messages", []) if m.get("role") == "user"]
+    check(
+        "MITM upstream input translated",
+        bool(user_msgs) and user_msgs[0].get("content") == "ping through mitm",
+        up_body.get("messages"),
+    )
 finally:
     echo_stop.set()
     upstream.shutdown()
@@ -323,6 +405,7 @@ finally:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+    shutil.rmtree(CERT_DIR, ignore_errors=True)
 
 print()
 print("FAILED:", fails if fails else "none")

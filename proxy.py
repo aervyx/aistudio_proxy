@@ -4,8 +4,10 @@ import json
 import os
 import re
 import socket
+import ssl
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 import httpx
@@ -69,6 +71,13 @@ app = FastAPI(title="Gemini-to-RouterAI Proxy")
 
 PUBLIC_PORT = int(os.getenv("PORT", "8080"))
 FORWARD_TIMEOUT = float(os.getenv("PROXY_FORWARD_TIMEOUT", "60"))
+_INTERCEPT_HOSTS_RAW = os.getenv("PROXY_INTERCEPT_HOSTS")
+if _INTERCEPT_HOSTS_RAW is None:
+    _INTERCEPT_HOSTS_RAW = "generativelanguage.googleapis.com"
+INTERCEPT_HOSTS = {
+    h.strip().lower() for h in _INTERCEPT_HOSTS_RAW.split(",") if h.strip()
+}
+PROXY_CA_DIR = Path(os.getenv("PROXY_CA_DIR") or (Path.home() / ".aistudio_proxy"))
 _HOP_BY_HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -102,7 +111,153 @@ def _parse_host_port(host_header: str, default_port: int = 80) -> tuple[str, int
 
 def _is_self_host(host_header: str) -> bool:
     hostname, port = _parse_host_port(host_header, PUBLIC_PORT)
+    if hostname in INTERCEPT_HOSTS:
+        return True
     return hostname in _LOCAL_HOSTNAMES and port == PUBLIC_PORT
+
+
+def _prepare_intercept_tls() -> ssl.SSLContext | None:
+    """Локальный CA и сертификат для HTTPS-перехвата Gemini-хостов."""
+    if not INTERCEPT_HOSTS:
+        return None
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    except ImportError:
+        print(
+            "HTTPS-перехват Gemini отключён: установите cryptography (pip install cryptography).",
+            flush=True,
+        )
+        return None
+
+    PROXY_CA_DIR.mkdir(parents=True, exist_ok=True)
+    ca_key_path = PROXY_CA_DIR / "ca.key"
+    ca_cert_path = PROXY_CA_DIR / "ca.pem"
+    server_key_path = PROXY_CA_DIR / "server.key"
+    server_cert_path = PROXY_CA_DIR / "server.pem"
+    now = datetime.now(timezone.utc)
+
+    if not (ca_key_path.exists() and ca_cert_path.exists()):
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_name = x509.Name(
+            [x509.NameAttribute(NameOID.COMMON_NAME, "aistudio_proxy Local CA")]
+        )
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        ca_key_path.write_bytes(
+            ca_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    else:
+        ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+        ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+
+    need_leaf = not (server_key_path.exists() and server_cert_path.exists())
+    if not need_leaf:
+        try:
+            old_cert = x509.load_pem_x509_certificate(server_cert_path.read_bytes())
+            san = old_cert.extensions.get_extension_for_class(
+                x509.SubjectAlternativeName
+            ).value.get_values_for_type(x509.DNSName)
+            if not INTERCEPT_HOSTS.issubset(set(san)):
+                need_leaf = True
+        except Exception:
+            need_leaf = True
+
+    if need_leaf:
+        leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        hosts = sorted(INTERCEPT_HOSTS)
+        leaf_cert = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hosts[0])]))
+            .issuer_name(ca_cert.subject)
+            .public_key(leaf_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=825))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=True,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
+            )
+            .add_extension(
+                x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        server_key_path.write_bytes(
+            leaf_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        server_cert_path.write_bytes(leaf_cert.public_bytes(serialization.Encoding.PEM))
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(str(server_cert_path), str(server_key_path))
+    print(
+        f"HTTPS-перехват включён для: {', '.join(sorted(INTERCEPT_HOSTS))}; "
+        f"CA-сертификат: {ca_cert_path}",
+        flush=True,
+    )
+    return ctx
 
 
 def _external_target_url(request: Request) -> str | None:
@@ -2231,6 +2386,7 @@ async def _handle_front_connection(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     internal_port: int,
+    tls_context: ssl.SSLContext | None = None,
 ) -> None:
     """Принимает запросы браузера: CONNECT туннелирует, остальное отдаёт FastAPI."""
     try:
@@ -2258,6 +2414,19 @@ async def _handle_front_connection(
         except Exception:
             pass
         host, port = _parse_host_port(target, 443)
+        if tls_context is not None and host.lower() in INTERCEPT_HOSTS:
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            try:
+                await asyncio.wait_for(writer.start_tls(tls_context), timeout=15)
+                remote_reader, remote_writer = await asyncio.open_connection(
+                    "127.0.0.1", internal_port
+                )
+            except Exception:
+                writer.close()
+                return
+            await _relay(reader, writer, remote_reader, remote_writer)
+            return
         try:
             remote_reader, remote_writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port), timeout=15
@@ -2287,6 +2456,7 @@ async def _handle_front_connection(
 async def _serve() -> None:
     import uvicorn
 
+    tls_context = _prepare_intercept_tls()
     internal_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     internal_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     internal_sock.bind(("127.0.0.1", 0))
@@ -2314,7 +2484,7 @@ async def _serve() -> None:
                 raise RuntimeError("uvicorn failed to start")
             await asyncio.sleep(0.01)
         public_server = await asyncio.start_server(
-            lambda r, w: _handle_front_connection(r, w, internal_port),
+            lambda r, w: _handle_front_connection(r, w, internal_port, tls_context),
             host="127.0.0.1",
             port=PUBLIC_PORT,
             reuse_address=True,
